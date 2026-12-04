@@ -46,6 +46,18 @@
 - 알려진 차이: SQLite 타입 친화성은 흉내 내지 않는다. TEXT 컬럼과 int 매개변수 비교는 오류가 난다. `avg()`처럼 정수로 떨어지는 NUMERIC은 int로 온다.
 - 검증: `tests/contract/test_python_sqlite_conversion.py`가 같은 예제 앱(`tests/fixtures/python_sqlite_app`)을 SQLite 원본과 변환 후 PostgreSQL에서 실행해 출력 JSON이 같음을 확인한다(이관된 행, identity 이어짐, 대소문자 무시 검색, 중복 키 예외, 자동 커밋 포함). 준비 단계는 SQLite 파일을 지우므로 변환본의 답은 PostgreSQL에서만 나올 수 있다.
 
+## Node 앱의 결정적 변환 (`better-sqlite3`, `node:sqlite`, `sqlite3`)
+
+Python 변환이 해당하지 않으면 `convert_node_sqlite_application`을 적용한다. 방식은 같다. 모듈 지정자(`require('better-sqlite3')`, ESM `import ... from 'node:sqlite'` 등)만 루트의 진입 파일(`sky-better-sqlite3.cjs`, `sky-node-sqlite.cjs`, `sky-sqlite3.cjs`)로 바꾼다. 진입 파일은 공통 모듈 `sky-sqlite-compat.cjs`(`src/assets/runtime`)를 쓴다.
+
+- **동기 드라이버는 동기로 유지**: better-sqlite3와 node:sqlite는 동기 API다. 워커 스레드가 PostgreSQL 연결 하나를 갖고, 호출한 쪽은 `Atomics.wait`로 답을 기다린다. 원래 드라이버도 쿼리 동안 이벤트 루프를 막으므로 의미는 같고, 쿼리마다 네트워크 왕복만큼 느려진다. sqlite3(콜백 API)는 같은 연결 위에서 순서대로 실행하고 콜백을 비동기로 부른다(`this.lastID`, `this.changes` 포함).
+- **유지하는 동작**: `?`·`:name`·`@name`·`$name` 매개변수(위치 배열·펼친 값·객체), `lastInsertRowid`/`lastID`(정수 키 테이블은 검토된 스키마로 `RETURNING`), better-sqlite3 `transaction()`(중첩은 SAVEPOINT), `pluck()`·`raw()`·`bind()`, `exec()`의 `BEGIN`/`COMMIT`, 드라이버별 오류 코드(`SQLITE_CONSTRAINT_PRIMARYKEY`, node:sqlite `ERR_SQLITE_ERROR` + `errcode`, sqlite3 `SQLITE_CONSTRAINT`). bigint·numeric 결과는 숫자로, 날짜 타입은 텍스트로 돌려준다.
+- **번역기**: Python 번역기를 JS로 옮겼다(`$1` 자리표시자). 두 번역기는 `tests/unit/test_sqlite_compat_parity.py`에서 같은 말뭉치로 PostgreSQL 텍스트·매개변수 순서·종류·거부 메시지가 같은지 비교한다. 로컬에서 9만 문장 불일치 0을 확인했다. 정규식 문자 클래스는 두 언어 모두 ASCII로 고정했다.
+- **연결 규칙**: Sky의 다른 PostgreSQL 런타임과 같다. `PG*` 환경, `PGSSLROOTCERT`로 `verify-full`(호스트 이름 검사 포함). `PGSSLMODE=disable`은 루프백 주소에서만 허용한다. 설정 오류나 `pg` 누락은 기다리지 않고 바로 오류가 된다.
+- **변환 전 거부(파일:줄)**: 리터럴 SQL(prepare/exec/run/get/all/each/pragma)의 미지원 방언, SQLite 전용 API(`function`, `aggregate`, `loadExtension`, `backup`, better-sqlite3 `serialize()`, `table`, `safeIntegers` 등), `:memory:`·읽기 전용 DB, 여러 DB 파일, TypeScript 소스, ORM·다른 드라이버(knex, sequelize, prisma, drizzle, `sqlite` 래퍼 등), `package.json` 없음. 템플릿 리터럴의 동적 SQL은 `review`에 남긴다.
+- **의존성**: `package.json`에 `pg@^8.16.3`을 추가한다. `package-lock.json`이 있으면 차단 `dependency_lock_update_required`를 붙인다(lock을 설치 스크립트 없이 다시 만들어야 함).
+- **검증**: `tests/contract/test_node_sqlite_conversion.py`가 node:sqlite 원본을 SQLite에서 실행한 답과, 세 드라이버 앱을 각각 변환해 새 PostgreSQL에서 실행한 답이 같음을 확인한다. CI는 `pg@8.16.3`을 설치 스크립트 없이 임시 디렉터리에 받아 이 테스트를 실행한다.
+
 ## 아직 연결하지 않은 경계
 
 후속 준비 큐 구현은 b-sqlite-preparation-queue.md를 참고한다. 이 서비스는 승인된 deploy 작업의 소비 루프에는 등록하지 않는다. 현재 승인된 deploy 작업의 소스를 변환하면 승인 digest가 깨지므로 build consumer가 소스를 임의로 수정하도록 연결해서는 안 된다.
