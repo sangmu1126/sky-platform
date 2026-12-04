@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from adapters.database.migrations import collect_sql_migrations
 from adapters.database.sqlite_snapshot import case_sensitive_identifiers, compile_sqlite_snapshot
 from application.deployment_core import source_digest
+from application.node_sqlite_conversion import convert_node_sqlite_application
 from application.python_sqlite_conversion import convert_python_sqlite_application
 from ports.artifacts import SourceArtifact
 
@@ -113,8 +114,11 @@ class SqliteSourcePreparation:
                 work = Path(temporary) / "work"
                 shutil.copytree(project, work)
                 result = stage_sqlite_migration(project, work, conversion)
-                # Deterministic only for stdlib-sqlite3 Python apps it can check; otherwise unchanged.
+                # Deterministic only for apps it can check (Python sqlite3; Node better-sqlite3,
+                # node:sqlite, sqlite3); otherwise the working copy stays unchanged.
                 application = convert_python_sqlite_application(work, conversion["schema"])
+                if application.get("reason") == "no_python_sqlite3_usage":
+                    application = convert_node_sqlite_application(work, conversion["schema"])
                 prepared = self.sources.capture_prepared(
                     principal, original, work, expected_digest=source_digest(work))
         application = {key: value[:20] if isinstance(value, list) else value for key, value in application.items()}
@@ -124,6 +128,8 @@ class SqliteSourcePreparation:
             else "postgres_application_conversion_required",
             "database_binding_required",
         ]
+        if application.get("dependency_lock_required"):
+            blockers.append("dependency_lock_update_required")  # pg was added to package.json
         if case_sensitive_identifiers(conversion["schema"]):
             blockers.append("postgres_identifier_case_review_required")
         return {"original_ref": original.record(), "prepared_ref": prepared.record(),

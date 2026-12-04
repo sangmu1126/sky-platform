@@ -37,8 +37,9 @@ _TOKEN = re.compile(
     r"""(?P<ws>\s+)|(?P<comment>--[^\n]*|/\*.*?\*/)|(?P<string>'(?:[^']|'')*')"""
     r"""|(?P<quoted>"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\])|(?P<qmark>\?\d*)|(?P<named>[:@$][A-Za-z_]\w*)"""
     r"""|(?P<number>\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)|(?P<word>[A-Za-z_][\w$]*)|(?P<op>\|\||<>|!=|<=|>=|::|.)""",
-    re.DOTALL,
+    re.DOTALL | re.ASCII,  # ASCII classes: the Node port (sky-sqlite-compat.cjs) must tokenize identically
 )
+_ASCII_SPACE = " \t\n\r\f\v"
 _UNSUPPORTED_FUNCTIONS = {
     "strftime",
     "julianday",
@@ -112,22 +113,30 @@ class Translation:
         )
 
 
-def translate(sql, *, primary_keys=None, returning=True):
-    """One statement (a trailing ';' is allowed). Raises NotSupportedError outside the supported set."""
+def translate(sql, *, primary_keys=None, returning=True, placeholders="pyformat"):
+    """One statement (a trailing ';' is allowed). Raises NotSupportedError outside the supported set.
+
+    placeholders: "pyformat" (%s / %(name)s, psycopg) or "dollar" ($1, $2; names map to
+    the position of their first use, as the Node compatibility module binds them).
+    """
     if not isinstance(sql, str):
         raise NotSupportedError("SQL text required")
     statements = list(_statements(_tokens(sql)))
     if len(statements) != 1:
-        raise NotSupportedError("Use executescript() for several statements")
-    return _translate(statements[0], primary_keys if primary_keys is not None else PRIMARY_KEYS, returning)
+        raise NotSupportedError("Several statements in one call: use executescript() or exec()")
+    keys = primary_keys if primary_keys is not None else PRIMARY_KEYS
+    return _translate(statements[0], keys, returning, placeholders)
 
 
-def translate_script(script):
+def translate_script(script, *, placeholders="pyformat"):
     """Each statement of an executescript() body, translated without parameters."""
-    return [_translate(statement, PRIMARY_KEYS, False) for statement in _statements(_tokens(script))]
+    return [
+        _translate(statement, PRIMARY_KEYS, False, placeholders) for statement in _statements(_tokens(script))
+    ]
 
 
-def _translate(tokens, primary_keys, returning):
+def _translate(tokens, primary_keys, returning, placeholders="pyformat"):
+    dollar = placeholders == "dollar"
     words = [text.upper() for kind, text in tokens if kind == "word"]
     first = words[0] if words else ""
     if first == "PRAGMA":
@@ -158,11 +167,13 @@ def _translate(tokens, primary_keys, returning):
             if text != "?":
                 raise NotSupportedError("Numbered ?NNN parameters are not supported")
             style = _style(style, "qmark")
-            out.append(("%s", True))
+            names.append(len(names) + 1)
+            out.append((f"${len(names)}" if dollar else "%s", True))
         elif kind == "named":
             style = _style(style, "named")
-            names.append(text[1:])
-            out.append((f"%({text[1:]})s", True))
+            if text[1:] not in names:
+                names.append(text[1:])
+            out.append((f"${names.index(text[1:]) + 1}" if dollar else f"%({text[1:]})s", True))
         elif kind == "quoted":
             if not text.startswith('"'):
                 raise NotSupportedError("Use double quotes for identifiers")
@@ -230,8 +241,9 @@ def _translate(tokens, primary_keys, returning):
             out.append((text, False))
     # With parameters psycopg reads every '%' as a placeholder marker, inside literals too.
     text = "".join(
-        part if placeholder or style is None else part.replace("%", "%%") for part, placeholder in out
-    ).strip()
+        part if placeholder or style is None or dollar else part.replace("%", "%%")
+        for part, placeholder in out
+    ).strip(_ASCII_SPACE)
     kind = "insert" if first == "INSERT" else "select" if first in ("SELECT", "WITH", "VALUES") else "other"
     if insert_ignore:
         text = _before_returning(text, " ON CONFLICT DO NOTHING")
@@ -277,8 +289,10 @@ def _limit_comma(significant, n):
 
 
 def _before_returning(text, clause):
-    match = re.search(r"\bRETURNING\b(?=(?:[^']*'[^']*')*[^']*\Z)", text, re.IGNORECASE)
-    return text[: match.start()].rstrip() + clause + " " + text[match.start() :] if match else text + clause
+    match = re.search(r"\bRETURNING\b(?=(?:[^']*'[^']*')*[^']*\Z)", text, re.IGNORECASE | re.ASCII)
+    if not match:
+        return text + clause
+    return text[: match.start()].rstrip(_ASCII_SPACE) + clause + " " + text[match.start() :]
 
 
 # ---------- DB-API ----------

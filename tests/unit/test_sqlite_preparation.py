@@ -138,7 +138,12 @@ def test_artifact_stage_is_deterministic_and_remains_blocked(projects):
         stage.prepare(principal, artifact, conversion, expected_source_digest=artifact.source_digest) == first
     )
     assert first["status"] == "application_conversion_required" and first["requires_new_review"] is True
-    assert first["blockers"] == ["postgres_application_conversion_required", "database_binding_required"]
+    # server.js uses node:sqlite: converted deterministically, still under a new review.
+    assert first["blockers"] == [
+        "postgres_application_conversion_review_required",
+        "database_binding_required",
+    ]
+    assert first["conversion"]["application"]["drivers"] == ["node:sqlite"]
     assert sources.store.get(artifact) == before and len(sources.store.data) == 2
     assert "winner" not in str(first)  # SQL data is not returned in worker status.
     from ports.artifacts import SourceArtifact
@@ -147,7 +152,8 @@ def test_artifact_stage_is_deterministic_and_remains_blocked(projects):
     with sources.restore(principal, prepared) as project:
         assert not (project / "data/scores.db").exists()
         assert (project / "migrations/0000_sky_sqlite_import.sql").is_file()
-        assert (project / "server.js").read_bytes() == (original / "server.js").read_bytes()
+        assert (project / "server.js").read_text() == "require('./sky-node-sqlite.cjs');"
+        assert (project / "sky-sqlite-compat.cjs").is_file()
 
 
 def test_artifact_review_and_cross_organization_rejected(projects):

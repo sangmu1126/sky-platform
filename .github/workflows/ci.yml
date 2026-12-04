@@ -204,12 +204,15 @@ jobs:
           printf 'SKY_TEST_BROWSER_CHROME=%s\n' "$chrome_binary" >> "$GITHUB_ENV"
       - name: Real browser preparation recovery
         run: pytest -q tests/unit/test_database_preparation_browser.py tests/contract/test_database_preparation_browser.py
+      - name: Install pg for the converted Node SQLite app contract (no install scripts)
+        run: npm install --prefix "$RUNNER_TEMP/sky-node-pg" --ignore-scripts --no-audit --no-fund pg@8.16.3
       - run: pytest --ignore=tests/unit/test_database_preparation_browser.py --ignore=tests/contract/test_database_preparation_browser.py
         env:
           SKY_TEST_K6_IMAGE: grafana/k6:2.3.0@sha256:9c2dee7f8ed74d317e4027c06a10f169b625638189de8d4555d0b3486a5aeb34
+          SKY_TEST_NODE_PG_MODULES: ${{ runner.temp }}/sky-node-pg/node_modules
       - name: UI and PostgreSQL JavaScript tests
         run: |
-          node --test tests/unit/test_tug_write_gate.cjs tests/unit/test_tug_postgres.cjs
+          node --test tests/unit/test_tug_write_gate.cjs tests/unit/test_tug_postgres.cjs tests/unit/test_sqlite_compat.cjs
           node tests/regression/test_postgres_ui.mjs
           node tests/regression/test_aws_backend_ui.mjs
           node tests/regression/test_deployment_read_ui.mjs
