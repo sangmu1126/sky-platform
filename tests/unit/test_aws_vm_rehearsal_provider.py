@@ -381,6 +381,9 @@ def test_provider_build_uses_offline_isolated_pip_and_minimal_environment(tmp_pa
     observed = {}
 
     def run(arguments, **kwargs):
+        if arguments[1:3] == ["-I", "-c"]:  # build-backend preflight
+            observed["preflight"] = arguments
+            return SimpleNamespace(returncode=0)
         observed.update(arguments=arguments, **kwargs)
         wheel_dir = Path(arguments[arguments.index("--wheel-dir") + 1])
         destination = wheel_dir / "sky_aws_vm_rehearsal_provider-0.1.0-py3-none-any.whl"
@@ -482,3 +485,24 @@ def test_provider_build_cli_requires_isolated_python(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         module.main(["--output-dir", str(tmp_path)])
     assert error.value.code == 2
+
+
+def test_provider_build_reports_a_missing_build_backend_before_running_pip(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "rehearsal_build_wheel_backend", PROJECT / "tools" / "build_wheel.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_descriptor_bytes", lambda _project: b'{"descriptor":true}\n')
+    calls = []
+
+    def run(arguments, **kwargs):
+        calls.append(arguments)
+        return SimpleNamespace(returncode=1)  # setuptools.build_meta is not importable
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(RuntimeError, match="setuptools>=69"):
+        module.build(project, tmp_path / "output", python=sys.executable)
+    assert len(calls) == 1 and calls[0][1:3] == ["-I", "-c"]  # pip wheel never ran
