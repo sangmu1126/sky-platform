@@ -137,6 +137,7 @@ def main(argv):
             "dedicated-database-recovery-status",
             "operating-review",
             "environment-execution",
+            "environment-replication-observer",
         ),
         required=True,
         help="Select outbox publisher or build consumer; ECS deployment requires --deploy-built-image",
@@ -200,6 +201,10 @@ def main(argv):
         "--once", action="store_true", help="Process one bounded batch or queue delivery and exit"
     )
     worker.add_argument("--interval", type=int, default=5)
+    worker.add_argument(
+        "--metrics-host", default="127.0.0.1", help="Replication observer /metrics listener address"
+    )
+    worker.add_argument("--metrics-port", type=int, default=9109, help="Replication observer /metrics port")
     migrate = modes.add_parser(
         "migrate",
         help="Apply pending PostgreSQL state migrations once and exit; safe to repeat",
@@ -585,8 +590,16 @@ def main(argv):
         parser.error("Recovery options require dedicated-database-recover mode")
     if args.recovery_config is not None and args.worker_mode != "dedicated-database-recover":
         parser.error("Recovery registration is used only for dedicated-database-recover")
-    if args.environment_execution_config and args.worker_mode != "environment-execution":
+    if args.environment_execution_config and args.worker_mode not in {
+        "environment-execution",
+        "environment-replication-observer",
+    }:
         parser.error("Environment execution manifest requires environment-execution mode")
+    if args.worker_mode == "environment-replication-observer":
+        from interfaces.replication_observer import run_replication_observer
+
+        run_replication_observer(args, parser)
+        return
     if args.worker_mode == "operating-review":
         from interfaces.operating_review_worker import run_operating_review
 

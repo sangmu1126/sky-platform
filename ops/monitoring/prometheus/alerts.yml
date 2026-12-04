@@ -46,3 +46,35 @@ groups:
         for: 2m
         labels: {severity: warning}
         annotations: {summary: "Game scoreboard read failed; persistence still needs functional verification"}
+  - name: sky-replication
+    rules:
+      - alert: SkyReplicationObserverDown
+        expr: up{job="sky-replication"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: "Replication observer is down: a relayed follow is not applied and slot risk is unwatched"}
+      - alert: SkyReplicationObservationFailed
+        expr: sky_replication_observation_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Continuous-sync transfer could not be observed; check its registered runtime"}
+      - alert: SkyReplicationObservationStale
+        expr: time() - sky_replication_observation_last_success_timestamp_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Continuous-sync observation has not succeeded for 5 minutes"}
+      - alert: SkyReplicationSlotCritical
+        expr: sky_replication_slot_risk == 2
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Replication slot may lose required WAL; recovery through this direction is at risk"}
+      - alert: SkyReplicationSlotAtRisk
+        expr: sky_replication_slot_risk == 1
+        for: 15m
+        labels: {severity: warning}
+        annotations: {summary: "Replication slot retains WAL or has no consumer; the primary's disk can fill"}
+      - alert: SkyReplicationFollowRetireDue
+        expr: sky_replication_follow_retire_due == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "A follow outlived its approved recovery window; retire it once rollback is no longer needed"}

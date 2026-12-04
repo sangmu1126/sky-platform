@@ -11,6 +11,12 @@ scrape_configs:
   - job_name: sky-observer
     static_configs:
       - targets: [observer:9108]
+  # Replication observer (worker --mode environment-replication-observer) runs where the
+  # registered runtime reaches both databases. Add a target file only where it runs:
+  # replication-targets/observer.json = [{"targets": ["HOST:9109"]}]. No file, no series.
+  - job_name: sky-replication
+    file_sd_configs:
+      - files: [/etc/prometheus/replication-targets/*.json]
   - job_name: prometheus
     static_configs:
       - targets: [localhost:9090]

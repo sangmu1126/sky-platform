@@ -74,3 +74,55 @@ tests:
       - eval_time: 3m
         alertname: GameWebSocketUnavailable
         exp_alerts: []
+  - interval: 15s
+    input_series:
+      - series: 'up{job="sky-replication",instance="worker:9109"}'
+        values: '0+0x20'
+      - series: 'sky_replication_observation_up{transfer="env-1"}'
+        values: '0+0x40'
+      - series: 'sky_replication_slot_risk{transfer="env-1",direction="reverse"}'
+        values: '2+0x8 1+0x80'
+      - series: 'sky_replication_follow_retire_due{transfer="env-1"}'
+        values: '0+0x4 1+0x60'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SkyReplicationObserverDown
+        exp_alerts:
+          - exp_labels: {job: sky-replication, instance: "worker:9109", severity: critical}
+            exp_annotations: {summary: "Replication observer is down: a relayed follow is not applied and slot risk is unwatched"}
+      - eval_time: 6m
+        alertname: SkyReplicationObservationFailed
+        exp_alerts:
+          - exp_labels: {transfer: env-1, severity: warning}
+            exp_annotations: {summary: "Continuous-sync transfer could not be observed; check its registered runtime"}
+      - eval_time: 90s
+        alertname: SkyReplicationSlotCritical
+        exp_alerts:
+          - exp_labels: {transfer: env-1, direction: reverse, severity: critical}
+            exp_annotations: {summary: "Replication slot may lose required WAL; recovery through this direction is at risk"}
+      - eval_time: 10m
+        alertname: SkyReplicationSlotAtRisk
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: SkyReplicationSlotAtRisk
+        exp_alerts:
+          - exp_labels: {transfer: env-1, direction: reverse, severity: warning}
+            exp_annotations: {summary: "Replication slot retains WAL or has no consumer; the primary's disk can fill"}
+      - eval_time: 5m
+        alertname: SkyReplicationFollowRetireDue
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SkyReplicationFollowRetireDue
+        exp_alerts:
+          - exp_labels: {transfer: env-1, severity: warning}
+            exp_annotations: {summary: "A follow outlived its approved recovery window; retire it once rollback is no longer needed"}
+  - interval: 15s
+    input_series:
+      - series: 'sky_replication_observation_last_success_timestamp_seconds{transfer="env-1"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: SkyReplicationObservationStale
+        exp_alerts:
+          - exp_labels: {transfer: env-1, severity: warning}
+            exp_annotations: {summary: "Continuous-sync observation has not succeeded for 5 minutes"}
