@@ -22,6 +22,9 @@ from adapters.database.environment_fence import PostgresEnvironmentWriteFence
 from adapters.database.environment_ownership import PostgresTransferOwnershipVerifier
 from adapters.database.environment_traffic import EnvironmentBlueGreenTraffic
 from adapters.database.environment_transfer import PostgresEnvironmentTransfer, RegisteredTransferEndpoint
+from adapters.database.logical_environment_transfer import PostgresLogicalEnvironmentTransfer
+from adapters.database.logical_replication import NAME as _REPLICATION_NAME
+from adapters.database.logical_replication import PublisherConnection
 from adapters.database.pinned_control_https import PinnedHTTPSControlTransport
 from adapters.onprem.database_inventory import (
     PinnedVmInventoryCommand,
@@ -56,6 +59,51 @@ _MATERIALS = {
     "target_control": ControlRuntimeSecretMaterial,
     "target_database": DatabaseRuntimeSecretMaterial,
 }
+# Only for an approved continuous-sync (method="cdc") transfer, and then required.
+_CDC_MATERIALS = {**_MATERIALS, "source_replication_database": DatabaseRuntimeSecretMaterial}
+_REPLICATION_ROLE = re.compile(r"sky_repl_[a-f0-9]{8,32}\Z")
+
+
+@dataclass(frozen=True)
+class RegisteredContinuousSyncRoute:
+    """How the target VM PostgreSQL server subscribes to the source RDS (forward only).
+
+    The subscriber connects to the registered RDS hostname with verify-full, using
+    a CA bundle at ``target_server_ca_path`` on the VM database server itself.
+    RDS -> VM reverse follow is not registered: RDS rarely reaches a private VM.
+    """
+
+    publisher_port: int
+    replication_role: str
+    target_server_ca_path: str
+    replication_name: str
+    # Recommended: a libpq passfile on the VM database server. Without it the password
+    # goes into CREATE SUBSCRIPTION, and a failed statement is written to that server's log.
+    target_server_passfile: str | None = None
+    # Stream verification is chunked server-side; the snapshot fallback keeps its own limit.
+    max_rows: int = 1_000_000
+
+    def __post_init__(self):
+        if type(self.publisher_port) is not int or not 1 <= self.publisher_port <= 65535:
+            raise ValueError("Pinned publisher port required")
+        if not isinstance(self.replication_role, str) or not _REPLICATION_ROLE.fullmatch(self.replication_role):
+            raise ValueError("Dedicated sky_repl_ replication role required")
+        if (
+            not isinstance(self.target_server_ca_path, str)
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]{1,255}", self.target_server_ca_path)
+            or ".." in self.target_server_ca_path.split("/")
+        ):
+            raise ValueError("Absolute CA path on the target database server required")
+        if not isinstance(self.replication_name, str) or not _REPLICATION_NAME.fullmatch(self.replication_name):
+            raise ValueError("Owned replication name required")
+        if self.target_server_passfile is not None and (
+            not isinstance(self.target_server_passfile, str)
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]{1,255}", self.target_server_passfile)
+            or ".." in self.target_server_passfile.split("/")
+        ):
+            raise ValueError("Absolute passfile path on the target database server required")
+        if type(self.max_rows) is not int or not 100_000 <= self.max_rows <= 10_000_000:
+            raise ValueError("Bounded continuous-sync row limit required")
 
 
 def _private_address(value):
@@ -218,6 +266,7 @@ class RegisteredEnvironmentRuntimeComposition:
     entrypoint_probe_ref: str
     max_rows: int = 100000
     max_bytes: int = 64 * 1024 * 1024
+    continuous_sync: RegisteredContinuousSyncRoute | None = None
 
     def __post_init__(self):
         transfer = self.router.transfer
@@ -280,6 +329,15 @@ class RegisteredEnvironmentRuntimeComposition:
             raise ValueError("Bounded transfer row limit required")
         if type(self.max_bytes) is not int or not 1 <= self.max_bytes <= 64 * 1024 * 1024:
             raise ValueError("Bounded transfer byte limit required")
+        if self.continuous_sync is not None and not isinstance(self.continuous_sync, RegisteredContinuousSyncRoute):
+            raise TypeError("Typed continuous-sync route required")
+        if (self.continuous_sync is not None) != (transfer.policy.method == "cdc"):
+            raise ValueError("Continuous-sync route must match the approved transfer method")
+        if self.continuous_sync is not None and self.continuous_sync.replication_role in {
+            self.source_endpoint.inventory.login_role,
+            self.source_writer_role,
+        }:
+            raise ValueError("Replication role must be distinct from transfer and writer roles")
 
     def document(self):
         def endpoint(value):
@@ -324,6 +382,8 @@ class RegisteredEnvironmentRuntimeComposition:
             "max_rows": self.max_rows,
             "max_bytes": self.max_bytes,
         }
+        if self.continuous_sync is not None:  # absent key keeps existing composition_ref values
+            value["continuous_sync"] = asdict(self.continuous_sync)
         digest = hashlib.sha256(
             json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         ).hexdigest()
@@ -419,13 +479,20 @@ class RegisteredAwsVmEnvironmentRuntimeComposer:
             or not callable(journal)
         ):
             raise ValueError("Exact guarded environment runtime execution required")
+        r = self.registration
+        if (execution.job.transfer.policy.method == "cdc") != (r.continuous_sync is not None):
+            raise ValueError("Continuous-sync AWS/VM runtime is not registered; use a write-pause transfer")
+        expected_materials = _CDC_MATERIALS if r.continuous_sync is not None else _MATERIALS
         if (
             not isinstance(materials, dict)
-            or set(materials) != set(_MATERIALS)
-            or any(not isinstance(materials[name], kind) for name, kind in _MATERIALS.items())
+            or set(materials) != set(expected_materials)
+            or any(not isinstance(materials[name], kind) for name, kind in expected_materials.items())
         ):
             raise TypeError("Complete typed environment runtime materials required")
-        r = self.registration
+        if r.continuous_sync is not None and (
+            materials["source_replication_database"].username != r.continuous_sync.replication_role
+        ):
+            raise ValueError("Replication secret role differs from the registered route")
         source_secret, target_secret = materials["source_database"], materials["target_database"]
         if (
             source_secret.username != r.source_endpoint.inventory.login_role
@@ -607,13 +674,31 @@ class RegisteredAwsVmEnvironmentRuntimeComposer:
             probe_entrypoint=probe_entrypoint,
         )
         traffic = EnvironmentBlueGreenTraffic(transfer, controllers[0], controllers[1], router, guard=guard)
+        sync = transport
+        if r.continuous_sync is not None:
+            route, secret = r.continuous_sync, materials["source_replication_database"]
+            # The source preflight still checks wal_level=logical and REPLICATION at runtime.
+            sync = PostgresLogicalEnvironmentTransfer(
+                transport,
+                PublisherConnection(
+                    r.source_rds.hostname,
+                    route.publisher_port,
+                    transfer.source.database_name,
+                    secret.username,
+                    None if route.target_server_passfile else secret.password,
+                    route.target_server_ca_path,
+                    passfile=route.target_server_passfile,
+                ),
+                route.replication_name,
+                max_rows=route.max_rows,
+            )
         flow = EnvironmentDatabaseCutover(
             transfer,
-            transport,
+            sync,
             source_fence,
             target_fence,
             traffic,
             guard=guard,
             journal=journal,
         )
-        return transport, flow
+        return sync, flow

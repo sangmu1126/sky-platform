@@ -13,6 +13,7 @@ from adapters.database.environment_control import EnvironmentApplicationControl
 from adapters.database.environment_fence import PostgresEnvironmentWriteFence
 from adapters.database.environment_traffic import EnvironmentBlueGreenTraffic
 from adapters.database.environment_transfer import PostgresEnvironmentTransfer
+from adapters.database.logical_environment_transfer import PostgresLogicalEnvironmentTransfer
 from adapters.onprem.environment_router import EnvironmentNginxRouter
 from application.environment_admission import RegisteredEnvironmentExecution
 from application.environment_cutover import EnvironmentDatabaseCutover
@@ -28,6 +29,8 @@ _PURPOSES = (
     "target_control",
     "target_database",
 )
+# An approved continuous-sync (method="cdc") transfer adds exactly one replication credential.
+_CDC_PURPOSES = (*_PURPOSES, "source_replication_database")
 
 
 @dataclass(frozen=True)
@@ -37,7 +40,7 @@ class RegisteredEnvironmentRuntimeSecret:
     version_ref: str
 
     def __post_init__(self):
-        if self.purpose not in _PURPOSES:
+        if self.purpose not in _CDC_PURPOSES:
             raise ValueError("Bounded environment runtime secret purpose required")
         _ref(self.secret_ref)
         _ref(self.version_ref)
@@ -60,7 +63,7 @@ class RegisteredEnvironmentTransferRuntimeRegistration:
             or not _COMPOSITION_REF.fullmatch(self.composition_ref)
             or not isinstance(self.secrets, tuple)
             or not all(isinstance(value, RegisteredEnvironmentRuntimeSecret) for value in self.secrets)
-            or tuple(value.purpose for value in self.secrets) != _PURPOSES
+            or tuple(value.purpose for value in self.secrets) not in {_PURPOSES, _CDC_PURPOSES}
             or len({value.secret_ref for value in self.secrets}) != len(self.secrets)
             or len({(value.secret_ref, value.version_ref) for value in self.secrets}) != len(self.secrets)
         ):
@@ -101,6 +104,9 @@ class RegisteredEnvironmentTransferRuntime:
             or getattr(composer, "execution", None) != execution
         ):
             raise ValueError("Runtime resolver or composer differs from registration")
+        purposes = tuple(value.purpose for value in registration.secrets)
+        if purposes != (_CDC_PURPOSES if execution.job.transfer.policy.method == "cdc" else _PURPOSES):
+            raise ValueError("Runtime secrets differ from the approved transfer method")
         self.execution, self.registration = execution, registration
         self.resolver, self.composer = resolver, composer
         self.reference = registration.document()["runtime_ref"]
@@ -121,18 +127,24 @@ class RegisteredEnvironmentTransferRuntime:
     @staticmethod
     def _validate_runtime(execution, transport, flow, *, guard, journal):
         transfer = execution.job.transfer
+        # A continuous-sync runtime wraps the same registered snapshot transport.
+        continuous = transfer.policy.method == "cdc"
+        inner = transport.transport if isinstance(transport, PostgresLogicalEnvironmentTransfer) else transport
         if (
-            not isinstance(transport, PostgresEnvironmentTransfer)
+            isinstance(transport, PostgresLogicalEnvironmentTransfer) != continuous
+            or not isinstance(inner, PostgresEnvironmentTransfer)
+            or inner.transfer != transfer
             or transport.transfer != transfer
             or not isinstance(flow, EnvironmentDatabaseCutover)
+            or flow.continuous_sync is not continuous
             or flow.transfer != transfer
             or flow._external_guard is not guard
             or flow.journal is not journal
             or getattr(flow.sync, "transport", None) is not transport
             or not isinstance(flow.source, PostgresEnvironmentWriteFence)
             or not isinstance(flow.target, PostgresEnvironmentWriteFence)
-            or flow.source.transport is not transport
-            or flow.target.transport is not transport
+            or flow.source.transport is not inner
+            or flow.target.transport is not inner
             or not isinstance(flow.traffic, EnvironmentBlueGreenTraffic)
             or flow.traffic.guard is not guard
             or not isinstance(flow.traffic.router, EnvironmentNginxRouter)

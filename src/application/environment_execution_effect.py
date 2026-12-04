@@ -124,9 +124,73 @@ class RegisteredEnvironmentTransferResources:
         }
 
 
-def _baseline(transfer, value, *, scopes):
+_REPLICATION_NAME = re.compile(r"sky_lr_[a-f0-9]{16}\Z")
+_REPLICATION_EVIDENCE = {
+    "name",
+    "barrier_lsn",
+    "lsn_confirmed",
+    "write_pause_seconds",
+    "phases",
+    "replication_removed",
+    "follow",
+}
+
+
+def _replication_evidence(value):
+    return (
+        isinstance(value, dict)
+        and set(value) == _REPLICATION_EVIDENCE
+        and isinstance(value["name"], str)
+        and _REPLICATION_NAME.fullmatch(value["name"]) is not None
+        and value["replication_removed"] == ["subscription", "slot", "publication"]
+        and type(value["lsn_confirmed"]) is bool
+        # A reverse follow (standby keeps receiving the new primary's writes) is optional.
+        and (
+            value["follow"] is None
+            or (isinstance(value["follow"], str) and _REPLICATION_NAME.fullmatch(value["follow"]) is not None)
+        )
+        and value["follow"] != value["name"]
+    )
+
+
+def _streaming_baseline(transfer, value):
+    """Copy receipt of a continuous-sync transfer: replication running, nothing verified yet."""
     plan = transfer.document()
+    tables = value.get("tables") if isinstance(value, dict) else None
+    if (
+        not isinstance(value, dict)
+        or set(value) != (_BASELINE_FIELDS | {"replication"})
+        or any(value.get(key) != plan[key] for key in ("plan_id", "source", "target"))
+        or not isinstance(value.get("schema_sha256"), str)
+        or not _DIGEST.fullmatch(value["schema_sha256"])
+        or not isinstance(tables, list)
+        or not 1 <= len(tables) <= 100
+        or any(not isinstance(name, str) or not 1 <= len(name.encode()) <= 63 for name in tables)
+        or len(set(tables)) != len(tables)
+        or not isinstance(value.get("replication"), str)
+        or not _REPLICATION_NAME.fullmatch(value["replication"])
+        or value.get("verified_scope") != "logical_replication_streaming"
+        or value.get("source_retained") is not True
+        or value.get("routing_changed") is not False
+        or value.get("ready_to_cutover") is not False
+        or value.get("requires_final_write_freeze") is not True
+    ):
+        raise ValueError("Exact registered environment streaming baseline required")
+    return value
+
+
+_STREAM_ROWS = 10_000_000  # chunked server-side verification (logical_replication)
+
+
+def _baseline(transfer, value, *, scopes, replication=False):
+    plan = transfer.document()
+    row_limit = _STREAM_ROWS if replication else 100000
     fields = set(value) if isinstance(value, dict) else set()
+    if replication:
+        # A drained continuous-sync baseline must prove the barrier ran and replication was removed.
+        if not isinstance(value, dict) or not _replication_evidence(value.get("replication")):
+            raise ValueError("Exact registered environment transfer baseline required")
+        fields = fields - {"replication"}
     tables = value.get("tables") if isinstance(value, dict) else None
     sequences = value.get("sequences", []) if isinstance(value, dict) else None
     if (
@@ -143,13 +207,13 @@ def _baseline(transfer, value, *, scopes):
             or not isinstance(item["table"], str)
             or not 1 <= len(item["table"].encode()) <= 63
             or type(item["rows"]) is not int
-            or not 0 <= item["rows"] <= 100000
+            or not 0 <= item["rows"] <= row_limit
             or not isinstance(item["sha256"], str)
             or not _DIGEST.fullmatch(item["sha256"])
             for item in tables
         )
         or len({item["table"] for item in tables}) != len(tables)
-        or sum(item["rows"] for item in tables) > 100000
+        or sum(item["rows"] for item in tables) > row_limit
         or not isinstance(sequences, list)
         or len(sequences) > 100
         or any(
@@ -239,34 +303,64 @@ class RegisteredEnvironmentTransferEffect:
                 raise ValueError("Exact current transfer registration verification required")
             guard()
             journal({"stage": "initial_copy", "status": "intent"})
-            baseline = _baseline(
-                transfer,
-                transport.copy(transfer, guard=guard),
-                scopes={"locked_table_snapshot_copy"},
-            )
-            guard()
-            journal({"stage": "initial_copy", "status": "observed"})
-            result = flow.promote(transfer, baseline)
-            final = _baseline(
-                transfer,
-                result.get("baseline") if isinstance(result, dict) else None,
-                scopes={"final_locked_refresh"},
-            )
-            elapsed = result.get("operation_elapsed_seconds")
-            if (
-                set(result) != _RECEIPT_FIELDS
-                or result.get("plan_id") != transfer.document()["plan_id"]
-                or result.get("binding") != transfer.document()["target"]
-                or final is not result["baseline"]
-                or result.get("single_writer") is not True
-                or result.get("source_retained") is not True
-                or result.get("availability_mode") != "bounded_write_pause"
-                or result.get("continuous_sync") is not False
-                or result.get("write_pause_budget_seconds") != transfer.policy.write_pause_budget_seconds
-                or type(elapsed) not in {int, float}
-                or (type(elapsed) is float and not math.isfinite(elapsed))
-                or not 0 <= elapsed <= transfer.policy.write_pause_budget_seconds
-            ):
-                raise ValueError("Exact bounded environment transfer receipt required")
-            guard()
-            return result
+            # The approved method (part of plan_id) selects which baselines are acceptable.
+            continuous = transfer.policy.method == "cdc"
+            if (getattr(transport, "continuous_sync", False) is True) != continuous:
+                raise ValueError("Runtime transport differs from the approved transfer method")
+            copied = transport.copy(transfer, guard=guard)
+            try:
+                return self._after_copy(transfer, transport, flow, copied, continuous, guard, journal)
+            except Exception as failure:
+                if continuous:
+                    # A started stream must not keep a source slot (and its WAL) after a failure,
+                    # but only the current owner may drop the registered name: after a lost lease
+                    # another worker may already stream under it.
+                    owned = True
+                    try:
+                        guard()
+                    except Exception:  # noqa: BLE001 -- ownership lost; reconcile instead
+                        owned = False
+                    if not owned:
+                        failure.add_note("Execution ownership lost; replication objects left for reconciliation")
+                        raise  # the original failure, with its own cause chain
+                    try:
+                        transport.cleanup(transfer, guard=guard)
+                    except Exception as cleanup_error:  # noqa: BLE001 -- keep the original outcome
+                        failure.add_note(
+                            f"Replication cleanup also failed: {type(cleanup_error).__name__}; slot may remain"
+                        )
+                raise
+
+    def _after_copy(self, transfer, transport, flow, copied, continuous, guard, journal):
+        baseline = (
+            _streaming_baseline(transfer, copied)
+            if continuous
+            else _baseline(transfer, copied, scopes={"locked_table_snapshot_copy"})
+        )
+        guard()
+        journal({"stage": "initial_copy", "status": "observed"})
+        result = flow.promote(transfer, baseline)
+        final = _baseline(
+            transfer,
+            result.get("baseline") if isinstance(result, dict) else None,
+            scopes={"logical_replication_drained"} if continuous else {"final_locked_refresh"},
+            replication=continuous,
+        )
+        elapsed = result.get("operation_elapsed_seconds")
+        if (
+            set(result) != _RECEIPT_FIELDS
+            or result.get("plan_id") != transfer.document()["plan_id"]
+            or result.get("binding") != transfer.document()["target"]
+            or final is not result["baseline"]
+            or result.get("single_writer") is not True
+            or result.get("source_retained") is not True
+            or result.get("availability_mode") != "bounded_write_pause"
+            or result.get("continuous_sync") is not continuous
+            or result.get("write_pause_budget_seconds") != transfer.policy.write_pause_budget_seconds
+            or type(elapsed) not in {int, float}
+            or (type(elapsed) is float and not math.isfinite(elapsed))
+            or not 0 <= elapsed <= transfer.policy.write_pause_budget_seconds
+        ):
+            raise ValueError("Exact bounded environment transfer receipt required")
+        guard()
+        return result
