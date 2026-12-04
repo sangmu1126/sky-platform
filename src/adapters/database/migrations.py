@@ -12,11 +12,115 @@ from assets import ASSET_ROOT
 
 
 MIGRATION_NAME = re.compile(r'([0-9]{4})_[a-z0-9_]+\.sql')
-TRANSACTION_CONTROL = re.compile(r'\b(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b', re.I)
+# Words that are rejected anywhere in SQL code (outside literals/comments).
+_CONTROL_WORDS = frozenset({'BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE'})
+# PostgreSQL synonyms that are only transaction control as a statement's first
+# word: END = COMMIT, ABORT = ROLLBACK (END also closes CASE expressions).
+_CONTROL_LEADING = frozenset({'END', 'ABORT', 'START'})
+# PostgreSQL concatenates string segments separated by whitespace that contains a
+# newline (scan.l quotecontinue); an E'' string keeps escape mode in later segments.
+_CONTINUE = re.compile(r"(?:[ \t\f]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f]+|--[^\n\r]*[\n\r])*'")
+_DOLLAR_TAG = re.compile(r'\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$')
 MAX_FILES = 32
 MAX_FILE_BYTES = 64 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024
 RDS_CA_SHA256 = 'fe45bbebf92ad3e27a583bbb2ddd1553c521ed4d49af5514dc0a40372ea5395c'
+
+
+def _word_start(char: str) -> bool:
+    return char == '_' or 'A' <= char <= 'Z' or 'a' <= char <= 'z' or ord(char) >= 0x80
+
+
+def _word_part(char: str) -> bool:
+    return _word_start(char) or char == '$' or '0' <= char <= '9'
+
+
+def transaction_control(sql: str) -> str | None:
+    """Return why SQL would escape the runner's per-file transaction, else None.
+
+    Mirrors PostgreSQL's lexer with standard_conforming_strings=on (the runner
+    pins it): string, escape-string, dollar-quoted, quoted-identifier and comment
+    contents are data, not commands. Anything the scanner cannot close fails.
+    The same rules live in postgres-migrator.js; shared cases keep them equal.
+    """
+    if "\v" in sql:
+        return "vertical tab is not supported"  # whitespace rules differ across PostgreSQL versions
+    i, n = 0, len(sql)
+    statement: list[str] = []
+    while i < n:
+        char = sql[i]
+        if char == ';':
+            statement = []
+            i += 1
+        elif sql.startswith('--', i):
+            while i < n and sql[i] not in '\r\n':
+                i += 1
+        elif sql.startswith('/*', i):
+            depth, i = 1, i + 2
+            while depth:
+                if i >= n:
+                    return 'unterminated comment'
+                if sql.startswith('/*', i):
+                    depth, i = depth + 1, i + 2
+                elif sql.startswith('*/', i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        elif char in '\'"':
+            i += 1
+            while True:
+                if i >= n:
+                    return 'unterminated quoted text'
+                if sql[i] == char:
+                    if i + 1 < n and sql[i + 1] == char:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif char == '$' and (tag := _DOLLAR_TAG.match(sql, i)):
+            end = sql.find(tag.group(), tag.end())
+            if end < 0:
+                return 'unterminated dollar quote'
+            i = end + len(tag.group())
+        elif '0' <= char <= '9':
+            while i < n and (_word_part(sql[i]) or sql[i] == '.'):
+                i += 1
+        elif _word_start(char):
+            start = i
+            while i < n and _word_part(sql[i]):
+                i += 1
+            word = sql[start:i]
+            # PostgreSQL folds only ASCII letters; never let Unicode case maps form a keyword.
+            word = word.upper() if word.isascii() else word
+            if word == 'E' and i < n and sql[i] == "'":
+                i += 1
+                while True:
+                    if i >= n:
+                        return 'unterminated quoted text'
+                    if sql[i] == '\\':
+                        i += 2
+                    elif sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                    elif sql[i] == "'":
+                        i += 1
+                        more = _CONTINUE.match(sql, i)
+                        if more is None:
+                            break
+                        i = more.end()  # next segment, still in escape mode
+                    else:
+                        i += 1
+                continue
+            statement.append(word)
+            if word in _CONTROL_WORDS:
+                return 'transaction control: ' + word
+            if len(statement) == 1 and word in _CONTROL_LEADING:
+                return 'transaction control: ' + word
+            if statement[:2] == ['PREPARE', 'TRANSACTION']:
+                return 'transaction control: PREPARE TRANSACTION'
+        else:
+            i += 1
+    return None
 
 
 def trusted_rds_ca_bundle() -> Path:
@@ -72,7 +176,7 @@ def collect_sql_migrations(project: Path) -> MigrationBundle:
             sql = data.decode('utf-8')
         except UnicodeDecodeError:
             raise ValueError('SQL 마이그레이션은 UTF-8이어야 합니다.') from None
-        if '\x00' in sql or not sql.strip() or TRANSACTION_CONTROL.search(sql):
+        if '\x00' in sql or not sql.strip() or transaction_control(sql):
             raise ValueError('빈 SQL·NUL·트랜잭션 제어문은 마이그레이션에 사용할 수 없습니다.')
         checksum = hashlib.sha256(data).hexdigest()
         digest.update(path.name.encode() + b'\0' + bytes.fromhex(checksum))

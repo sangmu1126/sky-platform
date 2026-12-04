@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
@@ -40,6 +41,10 @@ def smoke(image: str) -> None:
             connection.executemany('INSERT INTO readings VALUES (?, ?)',
                                    [(None, None), (7, 'same'), (7, 'same')])
             connection.execute('CREATE TABLE empty_table (value TEXT)')
+            connection.execute('CREATE TABLE samples (id INTEGER PRIMARY KEY, x REAL, raw BLOB)')
+            connection.execute('CREATE INDEX samples_x ON samples(x)')
+            connection.executemany('INSERT INTO samples (x, raw) VALUES (?, ?)',
+                                   [(0.1, b''), (1e300, bytes([0, 1, 255])), (float('-inf'), None), (None, b'x')])
         source_before = source.read_bytes()
         snapshot = compile_sqlite_snapshot(source)
         migrations = root / 'project' / 'migrations'
@@ -58,11 +63,11 @@ def smoke(image: str) -> None:
                 time.sleep(1)
             else:
                 raise RuntimeError('PostgreSQL 컨테이너가 준비되지 않았습니다.')
-            # Keep the verification VALUES intact while corrupting INSERTs.
+            # Keep the verification digest intact while corrupting INSERTs.
             # Same row counts must not allow changed values or multiplicities.
             corruptions = [
-                snapshot.sql.replace("VALUES (2, '한글');", "VALUES (2, 'changed');", 1),
-                snapshot.sql.replace('VALUES (NULL, NULL);', "VALUES (7, 'same');", 1),
+                snapshot.sql.replace("(2, '한글');", "(2, 'changed');", 1),
+                snapshot.sql.replace('(NULL, NULL),', "(7, 'same'),", 1),
             ]
             for corrupted in corruptions:
                 if corrupted == snapshot.sql:
@@ -102,6 +107,16 @@ def smoke(image: str) -> None:
                              '-c', "INSERT INTO posts (title) VALUES ('new') RETURNING id")
             if next_id.splitlines()[0] != '4':
                 raise AssertionError(f'SQLite AUTOINCREMENT 고수위 값이 보존되지 않았습니다: {next_id!r}')
+            typed = docker('exec', name, 'psql', '-X', '-A', '-t', '-F', ',', '-U', 'postgres', '-d', 'postgres', '-c',
+                           "SELECT coalesce(encode(float8send(x), 'hex'), 'null'), coalesce(encode(raw, 'hex'), 'null') "
+                           'FROM samples ORDER BY id')
+            want = [(struct.pack('>d', x).hex() if x is not None else 'null', r.hex() if r is not None else 'null')
+                    for x, r in [(0.1, b''), (1e300, bytes([0, 1, 255])), (float('-inf'), None), (None, b'x')]]
+            if [tuple(line.split(',')) for line in typed.splitlines()] != want:
+                raise AssertionError(f'REAL/BLOB values differ: {typed!r}')
+            if docker('exec', name, 'psql', '-X', '-A', '-t', '-U', 'postgres', '-d', 'postgres', '-c',
+                      "SELECT count(*) FROM pg_indexes WHERE indexname = 'samples_x'") != '1':
+                raise AssertionError('SQLite index was not created')
             if source.read_bytes() != source_before:
                 raise AssertionError('SQLite 원본이 변경됐습니다.')
             print('PASS: production migrator applied SQLite snapshot once and skipped it on replay')
@@ -109,6 +124,7 @@ def smoke(image: str) -> None:
             print('PASS: uploaded SQLite source remained unchanged')
             print('PASS: same-count value and duplicate changes rejected with complete transaction rollback')
             print('PASS: NULLs, duplicate rows and empty tables migrated through the production migrator')
+            print('PASS: REAL (bit-exact, incl. infinity), BLOB and a plain index migrated through the migrator')
         finally:
             docker('rm', '-f', name, timeout=30)
             subprocess.run(['docker', 'image', 'rm', migrator_image], capture_output=True,

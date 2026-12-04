@@ -91,3 +91,16 @@ def test_revocation_before_commit_rolls_back_schema_and_rows(workload):
             None,
             None,
         )
+
+
+def test_an_earlier_file_cannot_switch_string_lexing_to_hide_a_commit(workload):
+    # With standard strings (what the guard assumes) 0003 is one literal, so it is allowed
+    # and harmless. If 0002 could switch them off for the shared transaction, PostgreSQL
+    # would run the COMMIT, commit part of the bundle, then fail on 1/0.
+    project, connect = workload
+    (project / "migrations" / "0002_off.sql").write_text("SET standard_conforming_strings = off;")
+    (project / "migrations" / "0003_hidden.sql").write_text("SELECT '\\''; COMMIT; SELECT 1/0 --';")
+    report = apply_hosted_migrations(project, connect, guard=lambda: None)
+    assert report["migrations"] == 3 and report["replayed"] == 0
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM sky_schema_migrations").fetchone() == (3,)

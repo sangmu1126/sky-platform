@@ -17,6 +17,20 @@
 
 같은 입력을 재실행하면 같은 prepared artifact를 얻는다. 로컬 작업 복사본에서 재개할 때는 원본 스냅샷과 SQL의 완전 일치를 다시 검사한다. SQL 수정, 추가 마이그레이션, 행 수 변경, 심볼릭 링크, 원본과 작업 경로 중첩은 거부한다. 기존 로컬 에이전트의 과거 검토는 SQL manifest가 없어도 읽지만 새로운 artifact 준비 서비스는 manifest를 요구한다. 과거 B안 preview는 다시 준비해야 한다.
 
+## 생성 SQL v2와 검사 강화 (2026-12-04)
+
+- **형식 v2**: 첫 줄이 `-- Sky SQLite snapshot v2 <sha256>`이다. INSERT를 테이블당 100행씩 묶고, 값 검증은 값을 다시 적는 `EXCEPT ALL` 대신 행별 SHA-256 다중집합 해시를 PostgreSQL 안에서 비교한다. 행 텍스트는 형식 태그와 문자 길이를 붙여(`N;`, `I<int>;`, `T<len>:<text>;`) 열 경계가 섞이지 않는다. NULL·중복 행·모든 값은 그대로 검증하고 행 순서는 무시한다. 문자 길이 비교 때문에 대상 DB 인코딩은 UTF8이어야 한다. 다른 인코딩(SQL_ASCII 등)에서는 해시가 달라져 적용이 거부된다(안전한 방향). RDS 기본값은 UTF8이다. 같은 64 KiB 제한 안에서 TUG 형태 데이터가 177판에서 1,000행(명목 한도)까지 들어간다.
+- **v1과 호환되지 않는다**: 생성 SQL이 바뀌므로 migration SHA-256도 바뀐다. 기존 검토(`conversion["migration"]`)로 준비하면 "SQLite migration differs from review"로 거부되며 새로 검토해야 한다. 이미 v1을 적용한 DB에 다시 준비한 v2를 적용하면 마이그레이터가 checksum drift로 거부한다.
+- **트랜잭션 경계 검사**: 정규식 단어 검사를 PostgreSQL 어휘 규칙(표준 문자열, `E''`, 달러 인용, 따옴표 식별자, 중첩 주석)을 따르는 스캐너로 바꿨다. 데이터의 `begin`·`release`·`commit` 같은 단어는 더 이상 거부하지 않는다. 대신 문장 첫 단어 `END`(=COMMIT)·`ABORT`(=ROLLBACK)·`START`·`PREPARE TRANSACTION`을 새로 거부한다. 이전 검사는 이 둘을 놓쳐 실제 PostgreSQL에서 일부만 커밋되거나(`END`), 일부가 롤백됐는데 적용 완료로 기록되는(`ABORT`) 문제가 있었다. Python(`migrations.transaction_control`)과 Node 마이그레이터가 같은 38개 공통 케이스(`tests/fixtures/sql_transaction_control_cases.json`)로 같은 판정을 하고, 마이그레이터와 앱 역할 실행기(`hosted_migrations`)는 파일마다 `SET LOCAL standard_conforming_strings = on`을 먼저 실행한다. 그래서 앞 파일이 문자열 해석 방식을 바꿔 뒤 파일의 `COMMIT`을 리터럴로 위장할 수 없다. 줄바꿈으로 이어진 문자열 조각(`E'a'` 줄바꿈 `'…'`)은 PostgreSQL처럼 이스케이프 모드를 이어 읽는다. 수직 탭은 버전별 공백 규칙 차이 때문에 거부한다.
+- **지원 타입과 인덱스 확장**:
+  - `REAL`(→ `DOUBLE PRECISION`)과 `BLOB`(→ `BYTEA`)을 옮긴다.
+  - 부동소수 리터럴은 최단 왕복 표현(`repr`)을 쓴다.
+  - 검증은 텍스트가 아니라 IEEE 754 8바이트(`float8send`)로 비교한다. Python과 PostgreSQL의 부동소수 텍스트 표현이 다르기 때문이다. BLOB은 길이와 hex로 비교한다.
+  - 명시적 `CREATE [UNIQUE] INDEX`(일반 컬럼, 오름차순, BINARY 정렬, 비부분)는 데이터 적재 뒤 같은 트랜잭션에서 만든다.
+  - 여전히 거부: `NUMERIC`·`VARCHAR(n)` 같은 다른 선언 타입, 기본값, CHECK, 컬럼 UNIQUE 제약, 표현식·부분·내림차순·정렬 규칙 인덱스, 뷰·트리거.
+  - SQLite는 정수로 표현 가능한 REAL 값을 정수로 저장하므로 `-0.0`은 원본에서 이미 `0.0`이다.
+- **대소문자 식별자**: SQLite는 이름 대소문자를 구분하지 않지만 이전된 PostgreSQL 이름은 원래 대소문자를 유지하므로, 따옴표 없는 앱 SQL(`SELECT displayName FROM Users`)은 실패한다. 이런 이름이 있으면 미리보기에 `postgres_identifier_case_review` 차단과 이름 목록을, 준비 결과에 `postgres_identifier_case_review_required`를 추가한다. `sqlite_conversion` 검토 키 구성은 바꾸지 않았다.
+
 ## 아직 연결하지 않은 경계
 
 후속 준비 큐 구현은 b-sqlite-preparation-queue.md를 참고한다. 이 서비스는 승인된 deploy 작업의 소비 루프에는 등록하지 않는다. 현재 승인된 deploy 작업의 소스를 변환하면 승인 digest가 깨지므로 build consumer가 소스를 임의로 수정하도록 연결해서는 안 된다.
