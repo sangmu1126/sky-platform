@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 from adapters.database.migrations import collect_sql_migrations
-from adapters.database.sqlite_snapshot import compile_sqlite_snapshot
+from adapters.database.sqlite_snapshot import case_sensitive_identifiers, compile_sqlite_snapshot
 from application.deployment_core import source_digest
 from ports.artifacts import SourceArtifact
 
@@ -114,7 +114,9 @@ class SqliteSourcePreparation:
                 result = stage_sqlite_migration(project, work, conversion)
                 prepared = self.sources.capture_prepared(
                     principal, original, work, expected_digest=source_digest(work))
+        blockers = ["postgres_application_conversion_required", "database_binding_required"]
+        if case_sensitive_identifiers(conversion["schema"]):
+            blockers.append("postgres_identifier_case_review_required")
         return {"original_ref": original.record(), "prepared_ref": prepared.record(),
                 "conversion": result, "status": "application_conversion_required",
-                "blockers": ["postgres_application_conversion_required", "database_binding_required"],
-                "requires_new_review": True}
+                "blockers": blockers, "requires_new_review": True}

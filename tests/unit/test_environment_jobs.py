@@ -235,3 +235,15 @@ def test_current_runtime_requires_a_fresh_real_read_and_cannot_reuse_stale_succe
     }
     s.observe.side_effect = OSError("postgres-private-password")
     assert s.detail(actor, r.id)["runtime"]["available"] is False
+
+
+def test_game_job_worker_refuses_continuous_sync_before_any_external_intent(flow):
+    s, worker, _, r, store, history, transport, cutover, _ = flow
+    cdc = replace(r, transfer=replace(r.transfer, policy=replace(r.transfer.policy, method="cdc")))
+    s.registrations["game"] = cdc
+    submit(flow, review_revision=cdc.revision)
+    op = history[0]
+    assert worker.execute(op.id, op.attempt_id) == {"status": "failed"}
+    store.begin_external.assert_not_called()
+    transport.copy.assert_not_called()
+    cutover.promote.assert_not_called()

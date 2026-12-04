@@ -292,3 +292,44 @@ def test_runtime_rechecks_pin_chain_before_opening_secrets(tmp_path, implementat
     ):
         pass
     assert resolver.events == []
+
+
+def test_runtime_secret_set_must_match_the_approved_transfer_method(tmp_path):
+    execution = registered()
+    cdc_purposes = (*PURPOSES, "source_replication_database")
+
+    def with_purposes(selected, purposes):
+        return RegisteredEnvironmentTransferRuntimeRegistration(
+            selected.revision,
+            "ESR-" + "a" * 64,
+            "RTC-" + "b" * 64,
+            tuple(RegisteredEnvironmentRuntimeSecret(p, "secret-" + p, "version-" + p) for p in purposes),
+        )
+
+    composer = composer_fixture(tmp_path, execution)
+    # A write-pause execution never receives a replication credential.
+    with pytest.raises(ValueError, match="approved transfer method"):
+        RegisteredEnvironmentTransferRuntime(
+            execution, with_purposes(execution, cdc_purposes), Resolver(), composer
+        )
+    transfer = replace(execution.job.transfer, policy=replace(execution.job.transfer.policy, method="cdc"))
+    cdc = replace(execution, job=replace(execution.job, transfer=transfer))
+    composer.execution = cdc
+    resolver = Resolver(execution_revision=cdc.revision)
+    # A continuous-sync execution requires it.
+    with pytest.raises(ValueError, match="approved transfer method"):
+        RegisteredEnvironmentTransferRuntime(cdc, with_purposes(cdc, PURPOSES), resolver, composer)
+    RegisteredEnvironmentTransferRuntime(cdc, with_purposes(cdc, cdc_purposes), resolver, composer)
+
+
+def test_snapshot_runtime_cannot_serve_a_continuous_sync_execution(tmp_path):
+    execution, _, runtime = runtime_fixture(tmp_path)
+    guard, journal = Mock(), Mock()
+    with runtime(execution, guard=guard, journal=journal) as (transport, flow):
+        pass
+    transfer = replace(execution.job.transfer, policy=replace(execution.job.transfer.policy, method="cdc"))
+    cdc = replace(execution, job=replace(execution.job, transfer=transfer))
+    with pytest.raises(ValueError, match="Exact guarded"):
+        RegisteredEnvironmentTransferRuntime._validate_runtime(
+            cdc, transport, flow, guard=flow._external_guard, journal=flow.journal
+        )

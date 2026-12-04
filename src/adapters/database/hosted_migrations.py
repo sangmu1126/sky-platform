@@ -49,6 +49,9 @@ def apply_hosted_migrations(project, connect, *, guard, timeout_seconds=10):
                 if hashlib.sha256(raw).hexdigest() != migration.sha256 or expired.is_set():
                     raise ValueError("Migration changed or exceeded its deadline")
                 if migration.name not in known:
+                    # The transaction-control guard lexes with standard strings; an earlier
+                    # file must not switch them off for this one (all files share a transaction).
+                    connection.execute("SET LOCAL standard_conforming_strings = on")
                     connection.execute(raw.decode(), prepare=False)
                     connection.execute(
                         "INSERT INTO sky_schema_migrations(name,sha256) VALUES (%s,%s)",

@@ -85,7 +85,7 @@ def service(database):
 
 @pytest.fixture
 def upload(tmp_path):
-    def archive(sqlite=False):
+    def archive(sqlite=False, table="rounds(id INTEGER PRIMARY KEY, winner TEXT NOT NULL)"):
         files = {
             "package.json": json.dumps(
                 {"scripts": {"start": "node server.js"}, "dependencies": {"ws": "^8.22.0"}}
@@ -96,8 +96,10 @@ def upload(tmp_path):
         if sqlite:
             path = tmp_path / "scores.db"
             with sqlite3.connect(path) as db:
-                db.execute("CREATE TABLE IF NOT EXISTS rounds(id INTEGER PRIMARY KEY, winner TEXT NOT NULL)")
-                db.executemany("INSERT INTO rounds VALUES(?,?)", [(i, "A") for i in range(1, 14)])
+                db.execute("CREATE TABLE IF NOT EXISTS " + table)
+                db.executemany(
+                    f"INSERT INTO {table.split('(')[0]} VALUES(?,?)", [(i, "A") for i in range(1, 14)]
+                )
             files["data/scores.db"] = path.read_bytes()
             files["db.js"] = (
                 "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync('data/scores.db');"
@@ -159,12 +161,22 @@ def test_sqlite_game_preview_preserves_data_and_blocks_unconverted_deployment(se
     view = prepare(service, upload(sqlite=True))
     assert view["inspection"]["sqlite_conversion"]["row_counts"] == {"rounds": 13}
     assert any(blocker["code"] == "sqlite_conversion_required" for blocker in view["blockers"])
+    assert not any(blocker["code"] == "postgres_identifier_case_review" for blocker in view["blockers"])
     data = service.sources.store.data[next(key for key in service.sources.store.data if "/prepared/" in key)]
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         assert "data/scores.db" in z.namelist()
     with pytest.raises(PreviewUnavailable):
         service.approve(principal(), view["id"], view["preview_digest"])
     assert counts(service, database) == [1, 0, 0, 0, 0]
+
+
+def test_sqlite_preview_flags_identifiers_unquoted_postgres_sql_cannot_reach(service, database, upload):
+    view = prepare(service, upload(sqlite=True, table="Rounds(id INTEGER PRIMARY KEY, Winner TEXT NOT NULL)"))
+    blocker = next(b for b in view["blockers"] if b["code"] == "postgres_identifier_case_review")
+    assert blocker["identifiers"] == ["Rounds", "Rounds.Winner"]
+    assert "큰따옴표" in blocker["message"]
+    with pytest.raises(PreviewUnavailable):
+        service.approve(principal(), view["id"], view["preview_digest"])
 
 
 def test_actual_game_zip_when_supplied(service):

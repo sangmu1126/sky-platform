@@ -302,3 +302,154 @@ def test_effect_rechecks_its_digest_before_replaced_runtime_execution():
     replacement.assert_not_called()
     transport.verify_registration.assert_not_called()
     flow.promote.assert_not_called()
+
+
+def cdc_effect_fixture():
+    """Approved continuous-sync registration: streaming copy, drained final baseline."""
+    from dataclasses import replace
+
+    base = registered()
+    transfer = replace(base.job.transfer, policy=replace(base.job.transfer.policy, method="cdc"))
+    execution = replace(base, job=replace(base.job, transfer=transfer))
+    names = {key: transfer.document()[key] for key in ("plan_id", "source", "target")}
+    streaming = {
+        **baseline(execution, "logical_replication_streaming"),
+        "tables": ["scores"],
+        "replication": "sky_lr_" + "0" * 16,
+    }
+    drained = {
+        **baseline(execution, "logical_replication_drained"),
+        "replication": {
+            "name": "sky_lr_" + "0" * 16,
+            "barrier_lsn": "0/1A2B3C4",
+            "lsn_confirmed": True,
+            "write_pause_seconds": 1.2,
+            "phases": {"catch_up": 0.2, "stop_apply": 0.03, "verify": 0.9, "sequences": 0.07},
+            "replication_removed": ["subscription", "slot", "publication"],
+            "follow": "sky_lr_" + "1" * 16,
+        },
+    }
+    transport = Mock(transfer=transfer, continuous_sync=True)
+    transport.verify_registration.return_value = {
+        "plan_id": names["plan_id"],
+        "registration_verified": True,
+        "mutation": False,
+    }
+    transport.copy.return_value = streaming
+    result = {
+        "plan_id": names["plan_id"],
+        "binding": names["target"],
+        "baseline": drained,
+        "single_writer": True,
+        "source_retained": True,
+        "availability_mode": "bounded_write_pause",
+        "continuous_sync": True,
+        "operation_elapsed_seconds": 2.5,
+        "write_pause_budget_seconds": transfer.policy.write_pause_budget_seconds,
+    }
+    flow = Mock(transfer=transfer)
+    flow.promote.return_value = result
+
+    @contextmanager
+    def runtime(selected, *, guard, journal):
+        yield transport, flow
+
+    runtime.reference = "ETR-" + "c" * 64
+    runtime.execution = execution
+    effect = RegisteredEnvironmentTransferEffect(execution, "ETR-" + "c" * 64, runtime)
+    return execution, effect, transport, flow, result
+
+
+def test_cdc_registration_runs_streaming_copy_then_drained_cutover():
+    execution, effect, transport, flow, result = cdc_effect_fixture()
+    assert effect(execution, guard=Mock(), journal=Mock()) == result
+    flow.promote.assert_called_once_with(execution.job.transfer, transport.copy.return_value)
+
+
+@pytest.mark.parametrize(
+    "failure", ["snapshot_transport", "snapshot_copy", "snapshot_final", "flag", "evidence", "follow"]
+)
+def test_cdc_registration_rejects_mixed_profiles_and_unproven_teardown(failure):
+    execution, effect, transport, _, result = cdc_effect_fixture()
+    if failure == "snapshot_transport":
+        transport.continuous_sync = False
+    elif failure == "snapshot_copy":
+        transport.copy.return_value = baseline(execution, "locked_table_snapshot_copy")
+    elif failure == "snapshot_final":
+        result["baseline"] = baseline(execution, "final_locked_refresh")
+    elif failure == "flag":
+        result["continuous_sync"] = False
+    elif failure == "evidence":
+        result["baseline"]["replication"]["replication_removed"] = ["subscription"]
+    else:
+        result["baseline"]["replication"]["follow"] = result["baseline"]["replication"]["name"]
+    with pytest.raises(ValueError):
+        effect(execution, guard=Mock(), journal=Mock())
+    if failure == "snapshot_transport":
+        transport.copy.assert_not_called()
+
+
+def test_write_freeze_registration_rejects_a_continuous_transport_before_copy():
+    execution, effect, transport, _, _ = effect_fixture()
+    transport.continuous_sync = True
+    with pytest.raises(ValueError, match="approved transfer method"):
+        effect(execution, guard=Mock(), journal=Mock())
+    transport.copy.assert_not_called()
+
+
+def test_cdc_drained_baseline_without_replication_evidence_is_rejected():
+    execution, effect, _, _, result = cdc_effect_fixture()
+    del result["baseline"]["replication"]
+    with pytest.raises(ValueError, match="baseline"):
+        effect(execution, guard=Mock(), journal=Mock())
+
+
+@pytest.mark.parametrize("failure", ["copy_receipt", "promote"])
+def test_cdc_failure_after_copy_removes_replication_and_keeps_the_original_error(failure):
+    execution, effect, transport, flow, _ = cdc_effect_fixture()
+    if failure == "copy_receipt":
+        transport.copy.return_value = {**transport.copy.return_value, "tables": []}
+    else:
+        flow.promote.side_effect = RuntimeError("write-pause budget exceeded")
+    with pytest.raises((ValueError, RuntimeError)) as raised:
+        effect(execution, guard=Mock(), journal=Mock())
+    transport.cleanup.assert_called_once()
+    assert failure != "promote" or "budget" in str(raised.value)
+
+
+def test_write_freeze_failure_after_copy_does_not_touch_replication():
+    execution, effect, transport, flow, _ = effect_fixture()
+    flow.promote.side_effect = RuntimeError("boom")
+    with pytest.raises(RuntimeError):
+        effect(execution, guard=Mock(), journal=Mock())
+    transport.cleanup.assert_not_called()
+
+
+def test_row_limits_follow_the_approved_method():
+    execution, effect, _, _, result = cdc_effect_fixture()
+    result["baseline"]["tables"] = [{"table": "scores", "rows": 2_000_000, "sha256": "b" * 64}]
+    assert effect(execution, guard=Mock(), journal=Mock()) == result  # chunked stream verification
+    execution, effect, _, _, result = cdc_effect_fixture()
+    result["baseline"]["tables"] = [{"table": "scores", "rows": 10_000_001, "sha256": "b" * 64}]
+    with pytest.raises(ValueError):
+        effect(execution, guard=Mock(), journal=Mock())
+    execution, effect, _, _, result = effect_fixture()
+    result["baseline"]["tables"] = [{"table": "scores", "rows": 100_001, "sha256": "b" * 64}]
+    with pytest.raises(ValueError):
+        effect(execution, guard=Mock(), journal=Mock())
+
+
+def test_cdc_cleanup_is_skipped_when_execution_ownership_was_lost():
+    execution, effect, transport, flow, _ = cdc_effect_fixture()
+    flow.promote.side_effect = RuntimeError("Cutover execution ownership lost")
+    calls = {"n": 0}
+
+    def guard():
+        calls["n"] += 1
+        if flow.promote.called:
+            raise RuntimeError("lease lost")
+
+    with pytest.raises(RuntimeError, match="ownership lost") as raised:
+        effect(execution, guard=guard, journal=Mock())
+    transport.cleanup.assert_not_called()
+    assert any("left for reconciliation" in note for note in raised.value.__notes__)

@@ -14,11 +14,13 @@ from adapters.aws.registered_rds_inventory import RegisteredRdsInventory
 from adapters.database.environment_control import EnvironmentApplicationControl
 from adapters.database.environment_runtime_composer import (
     RegisteredAwsVmEnvironmentRuntimeComposer,
+    RegisteredContinuousSyncRoute,
     RegisteredEnvironmentRuntimeComposition,
     _materialize_ca,
     _runtime_workspace,
 )
 from adapters.database.environment_transfer import RegisteredTransferEndpoint
+from adapters.database.logical_environment_transfer import PostgresLogicalEnvironmentTransfer
 from adapters.database.migration_inventory import PostgresInventoryRegistration
 from adapters.onprem.database_inventory import VmDatabaseInventoryRegistration
 from adapters.onprem.environment_router import RegisteredEnvironmentRouter
@@ -42,7 +44,7 @@ class Adapter:
         return self.result(*args) if callable(self.result) else self.result
 
 
-def fixture(tmp_path):
+def fixture(tmp_path, route=None):
     tmp_path.chmod(0o700)
     execution = registered()
     transfer = execution.job.transfer
@@ -116,6 +118,7 @@ def fixture(tmp_path):
         digest,
         "RVR-" + "3" * 64,
         "EPR-" + "4" * 64,
+        continuous_sync=route,
     )
     runtime_verifier = Adapter(registration.runtime_verifier_ref, True)
     entrypoint_probe = Adapter(registration.entrypoint_probe_ref, {"binding_hash": "unused"})
@@ -467,3 +470,86 @@ def test_changed_registration_adapter_secret_or_ca_fails_closed(tmp_path, change
         message = "transport material changed"
     with pytest.raises(ValueError, match=message):
         composer(execution, materials, guard=Mock(), journal=Mock())
+
+
+ROUTE = RegisteredContinuousSyncRoute(5432, "sky_repl_" + "9" * 16, "/certs/rds-ca.pem", "sky_lr_" + "8" * 16)
+
+
+def cdc_execution(monkeypatch):
+    import sys
+
+    base = registered()
+    transfer = replace(base.job.transfer, policy=replace(base.job.transfer.policy, method="cdc"))
+    monkeypatch.setattr(
+        sys.modules[__name__], "registered", lambda: replace(base, job=replace(base.job, transfer=transfer))
+    )
+
+
+def test_continuous_sync_route_must_match_the_approved_method(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="approved transfer method"):
+        fixture(tmp_path, route=ROUTE)  # write_freeze registration
+    cdc_execution(monkeypatch)
+    with pytest.raises(ValueError, match="approved transfer method"):
+        fixture(tmp_path)  # cdc registration without a route
+
+
+def test_write_pause_composition_reference_is_unchanged_by_the_optional_route(tmp_path):
+    _, registration, _, _ = fixture(tmp_path)
+    assert "continuous_sync" not in registration.document()
+
+
+def test_cdc_composer_builds_logical_transport_over_the_same_guarded_graph(tmp_path, monkeypatch):
+    cdc_execution(monkeypatch)
+    execution, registration, composer, materials = fixture(tmp_path, route=ROUTE)
+    assert registration.document()["continuous_sync"]["replication_name"] == ROUTE.replication_name
+    with pytest.raises(TypeError, match="materials"):
+        composer(execution, materials, guard=Mock(), journal=Mock())
+    wrong = {
+        **materials,
+        "source_replication_database": DatabaseRuntimeSecretMaterial("sky_repl_other1", "pw"),
+    }
+    with pytest.raises(ValueError, match="Replication secret role"):
+        composer(execution, wrong, guard=Mock(), journal=Mock())
+    secret = DatabaseRuntimeSecretMaterial(ROUTE.replication_role, "replication-private-password")
+    with patch(
+        "adapters.database.environment_runtime_composer.ssl.create_default_context",
+        return_value=tls_context(),
+    ):
+        sync, flow = composer(
+            execution, {**materials, "source_replication_database": secret}, guard=Mock(), journal=Mock()
+        )
+    assert isinstance(sync, PostgresLogicalEnvironmentTransfer) and flow.continuous_sync is True
+    assert flow.sync.transport is sync and flow.source.transport is flow.target.transport is sync.transport
+    publisher = sync.replication.publisher
+    assert (publisher.host, publisher.port, publisher.user) == (
+        "source.rds.test",
+        5432,
+        ROUTE.replication_role,
+    )
+    assert publisher.sslrootcert == ROUTE.target_server_ca_path
+    assert sync.replication.name == ROUTE.replication_name and sync.follow is None
+    assert "replication-private-password" not in repr(publisher)
+
+
+def test_cdc_route_with_a_server_passfile_never_puts_the_password_in_sql(tmp_path, monkeypatch):
+    cdc_execution(monkeypatch)
+    route = replace(ROUTE, target_server_passfile="/var/lib/postgresql/.sky-repl.pgpass")
+    execution, _registration, composer, materials = fixture(tmp_path, route=route)
+    secret = DatabaseRuntimeSecretMaterial(ROUTE.replication_role, "replication-private-password")
+    with patch(
+        "adapters.database.environment_runtime_composer.ssl.create_default_context",
+        return_value=tls_context(),
+    ):
+        sync, _flow = composer(
+            execution, {**materials, "source_replication_database": secret}, guard=Mock(), journal=Mock()
+        )
+    conninfo = sync.replication.publisher.conninfo(ROUTE.replication_name)
+    assert "replication-private-password" not in conninfo and "passfile=" in conninfo
+    with pytest.raises(ValueError, match="passfile"):
+        replace(ROUTE, target_server_passfile="relative/path")
+
+
+@pytest.mark.parametrize("rows", [99_999, 10_000_001, "1000000"])
+def test_cdc_route_row_limit_is_bounded(rows):
+    with pytest.raises(ValueError, match="row limit"):
+        replace(ROUTE, max_rows=rows)

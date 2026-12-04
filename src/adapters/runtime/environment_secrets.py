@@ -23,6 +23,9 @@ _AWS_PURPOSES = {
     "target_control",
     "target_database",
 }
+# Required only for an approved continuous-sync transfer (see environment_execution_runtime).
+_AWS_OPTIONAL_PURPOSES = {"source_replication_database"}
+_AWS_PURPOSE_SETS = {tuple(sorted(_AWS_PURPOSES)), tuple(sorted(_AWS_PURPOSES | _AWS_OPTIONAL_PURPOSES))}
 _VERSION = re.compile(r"[A-Za-z0-9-]{32,64}\Z")
 
 
@@ -109,7 +112,7 @@ class RegisteredAwsEnvironmentSecret:
     required_tags: tuple[tuple[str, str], ...]
 
     def __post_init__(self):
-        if self.purpose not in _AWS_PURPOSES:
+        if self.purpose not in _AWS_PURPOSES | _AWS_OPTIONAL_PURPOSES:
             raise ValueError("AWS environment secret purpose required")
         _ref(self.secret_ref)
         if not isinstance(self.version_ref, str) or not _VERSION.fullmatch(self.version_ref):
@@ -298,7 +301,7 @@ class AwsAndPrivateEnvironmentSecretResolver:
         if (
             not isinstance(aws_secrets, tuple)
             or not all(isinstance(value, RegisteredAwsEnvironmentSecret) for value in aws_secrets)
-            or tuple(value.purpose for value in aws_secrets) != tuple(sorted(_AWS_PURPOSES))
+            or tuple(value.purpose for value in aws_secrets) not in _AWS_PURPOSE_SETS
             or len({value.secret_ref for value in aws_secrets}) != len(aws_secrets)
             or not isinstance(router_transport, RegisteredPrivateRouterTransportSecret)
             or router_transport.secret_ref in {value.secret_ref for value in aws_secrets}
@@ -358,7 +361,7 @@ class AwsAndPrivateEnvironmentSecretResolver:
             return (
                 isinstance(self.targets, MappingProxyType)
                 and dict(self.targets) == expected
-                and tuple(value.purpose for value in self.aws_secrets) == tuple(sorted(_AWS_PURPOSES))
+                and tuple(value.purpose for value in self.aws_secrets) in _AWS_PURPOSE_SETS
                 and all(value.secret_arn.startswith(prefix) for value in self.aws_secrets)
                 and self.reference == "ESR-" + self._registration_digest()
             )

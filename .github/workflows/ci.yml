@@ -152,6 +152,9 @@ jobs:
           PY
       - name: Build secret-free AWS VM rehearsal provider
         run: |
+          # The offline build (--no-index --no-build-isolation) uses the interpreter's own
+          # setuptools; fresh Python 3.12+ environments do not ship it.
+          python -m pip install 'setuptools>=69,<81'
           python -I providers/aws-vm-rehearsal/tools/build_wheel.py --output-dir /tmp/sky-environment-provider-wheels
           python - <<'PY'
           import csv

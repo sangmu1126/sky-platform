@@ -52,10 +52,13 @@ def test_response_enum_matches_offered_targets_and_is_request_local():
     planner = OpenAIInfrastructurePlanner(AISettings("fixture-key", "fixture-model"))
     with patch("application.infrastructure.urllib.request.build_opener") as opener:
         opener.return_value.open.side_effect = [response("local-docker"), response("cloud-run")]
-        planner.propose({"app.py": "hello"}, ["local-docker"], False,
-                        deployment_requirements=requirements())
-        planner.propose({"app.py": "hello"}, ["cloud-run", "aws-ecs-express"], True,
-                        deployment_requirements=requirements())
+        planner.propose({"app.py": "hello"}, ["local-docker"], False, deployment_requirements=requirements())
+        planner.propose(
+            {"app.py": "hello"},
+            ["cloud-run", "aws-ecs-express"],
+            True,
+            deployment_requirements=requirements(),
+        )
         payloads = [json.loads(call.args[0].data) for call in opener.return_value.open.call_args_list]
     for payload, targets in zip(payloads, [["local-docker"], ["cloud-run", "aws-ecs-express"]]):
         inputs = json.loads(payload["input"])
@@ -84,8 +87,7 @@ def test_invalid_or_explicit_only_choices_never_reach_the_api(targets, public):
     planner = OpenAIInfrastructurePlanner(AISettings("fixture-key", "fixture-model"))
     with patch("application.infrastructure.read_response") as request:
         with pytest.raises(ValueError):
-            planner.propose({"app.py": "hello"}, targets, public,
-                            deployment_requirements=requirements())
+            planner.propose({"app.py": "hello"}, targets, public, deployment_requirements=requirements())
         request.assert_not_called()
 
 
@@ -134,8 +136,13 @@ def test_model_request_records_explicit_public_url_requirement():
     planner = OpenAIInfrastructurePlanner(AISettings("fixture-key", "fixture-model"))
     with patch("application.infrastructure.urllib.request.build_opener") as opener:
         opener.return_value.open.return_value = response("aws-ecs-express")
-        planner.propose({"app.py": "hello"}, ["aws-ecs-express"], True,
-                        deployment_requirements=requirements(), public_url_required=True)
+        planner.propose(
+            {"app.py": "hello"},
+            ["aws-ecs-express"],
+            True,
+            deployment_requirements=requirements(),
+            public_url_required=True,
+        )
         payload = json.loads(opener.return_value.open.call_args.args[0].data)
     assert json.loads(payload["input"])["selection_conditions"] == {
         "public_access_allowed": True,

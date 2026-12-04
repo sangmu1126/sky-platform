@@ -428,3 +428,31 @@ def test_private_file_hash_uses_exact_bytes(tmp_path):
     registration = private_router_transport_registration("secret-router", key, hosts)
     assert registration.private_key_sha256 == hashlib.sha256(key.read_bytes()).hexdigest()
     assert registration.known_hosts_sha256 == hashlib.sha256(hosts.read_bytes()).hexdigest()
+
+
+def test_only_the_continuous_sync_replication_credential_may_be_added(tmp_path):
+    _, targets, router, sts, secrets, _ = fixture(tmp_path)
+    replication = aws_target("source_replication_database", len(targets))
+    with_replication = tuple(sorted((*targets, replication), key=lambda value: value.purpose))
+    resolver = AwsAndPrivateEnvironmentSecretResolver(
+        execution_revision=registered().revision,
+        account_id=ACCOUNT,
+        region=REGION,
+        aws_secrets=with_replication,
+        router_transport=router,
+        sts=sts,
+        secretsmanager=secrets,
+    )
+    assert resolver.reference.startswith("ESR-")
+    with pytest.raises(ValueError):
+        aws_target("source_superuser_database", len(targets))
+    with pytest.raises(ValueError, match="Canonical environment secret targets"):
+        AwsAndPrivateEnvironmentSecretResolver(
+            execution_revision=registered().revision,
+            account_id=ACCOUNT,
+            region=REGION,
+            aws_secrets=(*targets, replication),  # not canonical order
+            router_transport=router,
+            sts=sts,
+            secretsmanager=secrets,
+        )

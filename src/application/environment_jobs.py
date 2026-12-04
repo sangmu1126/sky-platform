@@ -289,6 +289,10 @@ class EnvironmentJobWorker:
         begun = False
         try:
             guard()
+            if r.transfer.policy.method != "write_freeze":
+                # This worker's runtime, recovery baselines and failure handling are write-pause
+                # only; continuous sync runs through the registered environment effect instead.
+                raise ValueError("Continuous-sync transfers are not supported by the game job worker")
             if s.preflight(r, c["action"]) is not True:
                 raise ValueError("Current game runtime differs from review")
             previous = store.get(c["previous_operation_id"]) if c["previous_operation_id"] else None

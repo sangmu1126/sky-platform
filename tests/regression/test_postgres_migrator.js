@@ -6,7 +6,31 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const {applyMigrations} = require('../../src/assets/infra/postgres-migrator.js');
+const {applyMigrations, transactionControl} = require('../../src/assets/infra/postgres-migrator.js');
+
+test('transaction guard matches the Python guard on shared cases', () => {
+  const cases = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', 'fixtures', 'sql_transaction_control_cases.json'), 'utf8'));
+  assert.ok(cases.length > 20);
+  for (const item of cases) {
+    assert.equal(transactionControl(item.sql), item.reason, item.sql);
+  }
+});
+
+test('END and ABORT synonyms are rejected before touching the database', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sky-migration-'));
+  try {
+    for (const sql of ['CREATE TABLE a (x int);\nEND;\nCREATE TABLE b (x int);',
+      'CREATE TABLE a (x int);\nABORT;\nCREATE TABLE b (x int);']) {
+      fs.writeFileSync(path.join(directory, '0001_split.sql'), sql);
+      const entry = {name: '0001_split.sql', sha256: crypto.createHash('sha256').update(sql).digest('hex')};
+      const client = {query() {throw new Error('Database should not be contacted');}};
+      await assert.rejects(applyMigrations(client, [entry], directory), /transaction control/);
+    }
+  } finally {
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
 
 test('applies a migration once and rejects checksum drift', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sky-migration-'));

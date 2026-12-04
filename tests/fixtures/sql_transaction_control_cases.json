@@ -1,0 +1,154 @@
+[
+ {
+  "sql": "INSERT INTO notes (body) VALUES ('Let''s begin');",
+  "reason": null
+ },
+ {
+  "sql": "INSERT INTO notes (body) VALUES ('Release 2.0; commit message; ROLLBACK plan; END;');",
+  "reason": null
+ },
+ {
+  "sql": "CREATE TABLE \"release\" (\"begin\" BIGINT, \"end\" TEXT);",
+  "reason": null
+ },
+ {
+  "sql": "SELECT begin_at, released, end_value FROM t;",
+  "reason": null
+ },
+ {
+  "sql": "SELECT 1 / CASE WHEN (SELECT COUNT(*) FROM t) = 1 THEN 1 ELSE 0 END;",
+  "reason": null
+ },
+ {
+  "sql": "-- BEGIN in a comment\nSELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "/* COMMIT /* nested END; */ ABORT */ SELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "DO $$ BEGIN PERFORM 1; END $$;",
+  "reason": null
+ },
+ {
+  "sql": "DO $body$ BEGIN RAISE NOTICE 'x'; END $body$;",
+  "reason": null
+ },
+ {
+  "sql": "SELECT E'it\\'s; COMMIT; --';",
+  "reason": null
+ },
+ {
+  "sql": "SELECT e'a\\\\'; SELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "PREPARE q AS SELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "SELECT 1; COMMıT;",
+  "reason": null
+ },
+ {
+  "sql": "CREATE TABLE t (id BIGINT); -- END\n",
+  "reason": null
+ },
+ {
+  "sql": "BEGIN; CREATE TABLE t (x int); COMMIT;",
+  "reason": "transaction control: BEGIN"
+ },
+ {
+  "sql": "CREATE TABLE a (x int); commit and chain;",
+  "reason": "transaction control: COMMIT"
+ },
+ {
+  "sql": "SAVEPOINT s;",
+  "reason": "transaction control: SAVEPOINT"
+ },
+ {
+  "sql": "RELEASE SAVEPOINT s;",
+  "reason": "transaction control: RELEASE"
+ },
+ {
+  "sql": "SELECT 1; ROLLBACK TO s;",
+  "reason": "transaction control: ROLLBACK"
+ },
+ {
+  "sql": "CREATE TABLE a (x int);\nEND;\nCREATE TABLE b (x int);",
+  "reason": "transaction control: END"
+ },
+ {
+  "sql": "CREATE TABLE a (x int); end transaction;",
+  "reason": "transaction control: END"
+ },
+ {
+  "sql": "CREATE TABLE a (x int); /* note */ END;",
+  "reason": "transaction control: END"
+ },
+ {
+  "sql": "CREATE TABLE a (x int);\nABORT;\nCREATE TABLE b (x int);",
+  "reason": "transaction control: ABORT"
+ },
+ {
+  "sql": "START TRANSACTION;",
+  "reason": "transaction control: START"
+ },
+ {
+  "sql": "PREPARE TRANSACTION 'x';",
+  "reason": "transaction control: PREPARE TRANSACTION"
+ },
+ {
+  "sql": "SELECT '\\'; COMMIT; --';",
+  "reason": "transaction control: COMMIT"
+ },
+ {
+  "sql": "SELECT x$$ COMMIT $$;",
+  "reason": "transaction control: COMMIT"
+ },
+ {
+  "sql": "SELECT 'unterminated;",
+  "reason": "unterminated quoted text"
+ },
+ {
+  "sql": "SELECT \"unterminated;",
+  "reason": "unterminated quoted text"
+ },
+ {
+  "sql": "SELECT E'\\';",
+  "reason": "unterminated quoted text"
+ },
+ {
+  "sql": "SELECT $tag$ body;",
+  "reason": "unterminated dollar quote"
+ },
+ {
+  "sql": "/* open /* nested */ SELECT 1;",
+  "reason": "unterminated comment"
+ },
+ {
+  "sql": "SELECT E'a'\n'\\''; COMMIT; --'",
+  "reason": "transaction control: COMMIT"
+ },
+ {
+  "sql": "SELECT E'a'\n'\\'';\nCOMMIT;",
+  "reason": "transaction control: COMMIT"
+ },
+ {
+  "sql": "SELECT E'a' -- note\n  -- more\n'\\'x'; END;",
+  "reason": "transaction control: END"
+ },
+ {
+  "sql": "SELECT E'a' 'b'; SELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "SELECT 'a'\n'b'; SELECT 1;",
+  "reason": null
+ },
+ {
+  "sql": "SELECT 1;\u000bCOMMIT;",
+  "reason": "vertical tab is not supported"
+ }
+]

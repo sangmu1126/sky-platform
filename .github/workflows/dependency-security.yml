@@ -33,7 +33,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   guest-compatibility:
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to 26.04, which has no Python 3.9 build; 24.04 still does.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     strategy:
       matrix:

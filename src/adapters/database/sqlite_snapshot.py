@@ -6,18 +6,24 @@ This module does not rewrite application queries. Unsupported SQLite features fa
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import sqlite3
+import struct
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from adapters.database.migrations import TRANSACTION_CONTROL
+from adapters.database.migrations import transaction_control
 
 MAX_DATABASE_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 1000
 MAX_SQL_BYTES = 64 * 1024
 MAX_TABLES = 8
+# v2: batched INSERTs and digest verification (v1 repeated every value).
+FORMAT_VERSION = 2
+INSERT_BATCH = 100
+PG_TYPES = {"INTEGER": "BIGINT", "TEXT": "TEXT", "REAL": "DOUBLE PRECISION", "BLOB": "BYTEA"}
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 SIMPLE_TABLE = re.compile(
     r'\ACREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>"?[A-Za-z_][A-Za-z0-9_]*"?)\s*'
@@ -25,7 +31,7 @@ SIMPLE_TABLE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 COLUMN = re.compile(
-    r'\A(?P<name>"?[A-Za-z_][A-Za-z0-9_]*"?)\s+(?P<type>INTEGER|TEXT)'
+    r'\A(?P<name>"?[A-Za-z_][A-Za-z0-9_]*"?)\s+(?P<type>INTEGER|TEXT|REAL|BLOB)'
     r"(?:\s+(?P<constraint>PRIMARY\s+KEY(?:\s+AUTOINCREMENT)?|NOT\s+NULL))?\Z",
     re.IGNORECASE,
 )
@@ -54,9 +60,62 @@ def _literal(value: object) -> str:
         return "NULL"
     if type(value) is int:
         return str(value)
+    if type(value) is float and not math.isnan(value):
+        # repr() is the shortest text that round-trips to the same IEEE 754 double.
+        text = "Infinity" if value == math.inf else "-Infinity" if value == -math.inf else repr(value)
+        return f"'{text}'::float8"
+    if type(value) is bytes:
+        return f"decode('{value.hex()}', 'hex')"
     if isinstance(value, str) and "\x00" not in value:
         return "'" + value.replace("'", "''") + "'"
-    raise ValueError("현재 SQLite 이전은 정수·텍스트·NULL 값만 지원합니다.")
+    raise ValueError("현재 SQLite 이전은 정수·실수·텍스트·BLOB·NULL 값만 지원합니다.")
+
+
+def case_sensitive_identifiers(schema: dict) -> list[str]:
+    """Table/column names that unquoted PostgreSQL SQL will no longer reach.
+
+    SQLite matches identifiers case-insensitively; the snapshot keeps the exact
+    name ("Users"), and PostgreSQL folds unquoted references to lowercase (users).
+    """
+    names = []
+    for table, columns in sorted(schema.items()):
+        if table != table.lower():
+            names.append(table)
+        names.extend(f"{table}.{column['name']}" for column in columns if column["name"] != column["name"].lower())
+    return names
+
+
+def _row_text(names: list[str], declared: list[tuple[str, str, str]]) -> str:
+    """PostgreSQL expression for the canonical row text that _canonical_row builds."""
+    parts = []
+    for quoted, (_, column_type, _) in zip(names, declared):
+        if column_type == "INTEGER":
+            parts.append(f"COALESCE('I' || {quoted}::text || ';', 'N;')")
+        elif column_type == "REAL":
+            # Exact bits, not text: Python and PostgreSQL format doubles differently.
+            parts.append(f"COALESCE('R' || encode(float8send({quoted}), 'hex') || ';', 'N;')")
+        elif column_type == "BLOB":
+            parts.append(f"COALESCE('B' || length({quoted})::text || ':' || encode({quoted}, 'hex') || ';', 'N;')")
+        else:
+            parts.append(f"COALESCE('T' || length({quoted})::text || ':' || {quoted} || ';', 'N;')")
+    return " || ".join(parts)
+
+
+def _canonical_row(row: tuple) -> str:
+    # Type tags and character lengths make concatenation unambiguous.
+    return "".join(
+        "N;" if value is None
+        else f"I{value};" if type(value) is int
+        else f"R{struct.pack('>d', value).hex()};" if type(value) is float
+        else f"B{len(value)}:{value.hex()};" if type(value) is bytes
+        else f"T{len(value)}:{value};"
+        for value in row
+    )
+
+
+def _rows_digest(rows: list[tuple]) -> str:
+    hashes = sorted(hashlib.sha256(_canonical_row(row).encode("utf-8")).hexdigest() for row in rows)
+    return hashlib.sha256("".join(hashes).encode("utf-8")).hexdigest()
 
 
 def _declared_columns(table_name: str, ddl: str) -> list[tuple[str, str, str]]:
@@ -102,11 +161,16 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                 "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name"
             ).fetchall()
             tables = [(name, ddl) for kind, name, ddl in objects if kind == "table"]
-            if not 1 <= len(tables) <= MAX_TABLES or any(kind != "table" for kind, _, _ in objects):
+            # Explicit CREATE INDEX statements are carried (validated per table below).
+            if not 1 <= len(tables) <= MAX_TABLES or any(
+                kind not in {"table", "index"} or ddl is None for kind, _, ddl in objects
+            ):
                 raise ValueError(
-                    "현재는 1–8개 기본 테이블만 지원합니다. 뷰·인덱스·트리거는 별도 이전이 필요합니다."
+                    "현재는 1–8개 기본 테이블과 단순 인덱스만 지원합니다. 뷰·트리거는 별도 이전이 필요합니다."
                 )
-            sql = ["-- Sky SQLite snapshot " + digest, "SET LOCAL standard_conforming_strings = on;"]
+            indexes_sql = []
+            sql = [f"-- Sky SQLite snapshot v{FORMAT_VERSION} " + digest,
+                   "SET LOCAL standard_conforming_strings = on;"]
             counts: dict[str, int] = {}
             schema: dict[str, list[dict[str, str | bool]]] = {}
             total_rows = 0
@@ -120,8 +184,21 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                     raise ValueError(f"{name}: 생성·숨김 컬럼은 지원하지 않습니다.")
                 if connection.execute(f"PRAGMA foreign_key_list({table})").fetchone():
                     raise ValueError(f"{name}: 외래 키는 별도 이전이 필요합니다.")
-                if connection.execute(f"PRAGMA index_list({table})").fetchone():
-                    raise ValueError(f"{name}: 인덱스·복합 제약은 별도 이전이 필요합니다.")
+                for _, index_name, unique, origin, partial in connection.execute(
+                    f"PRAGMA index_list({table})"
+                ).fetchall():
+                    # Only explicit, plain column indexes: no UNIQUE constraints, expressions,
+                    # partial indexes, DESC keys or non-binary collations.
+                    if origin != "c" or partial:
+                        raise ValueError(f"{name}: 인덱스·복합 제약은 별도 이전이 필요합니다.")
+                    keys = [row for row in connection.execute(
+                        f"PRAGMA index_xinfo({_identifier(index_name)})").fetchall() if row[5]]
+                    if not keys or any(cid < 0 or desc or coll != "BINARY" for _, cid, _, desc, coll, _ in keys):
+                        raise ValueError(f"{name}.{index_name}: 단순 컬럼 인덱스만 지원합니다.")
+                    indexes_sql.append(
+                        f"CREATE {'UNIQUE ' if unique else ''}INDEX {_identifier(index_name)} ON {table} ("
+                        + ", ".join(_identifier(column) for _, _, column, _, _, _ in keys) + ");"
+                    )
                 primary = [column for column in columns if column[5]]
                 if len(primary) > 1 or (primary and primary[0][2].upper() != "INTEGER"):
                     raise ValueError(f"{name}: 단일 INTEGER 기본 키만 지원합니다.")
@@ -140,9 +217,9 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                         raise ValueError(f"{name}.{column_name}: SQLite 컬럼 정의가 예상과 다릅니다.")
                     quoted = _identifier(column_name)
                     column_type = declared_type.upper()
-                    if default is not None or column_type not in {"INTEGER", "TEXT"}:
+                    if default is not None or column_type not in PG_TYPES:
                         raise ValueError(f"{name}.{column_name}: 형식 또는 기본값이 지원 범위 밖입니다.")
-                    pg_type = "BIGINT" if column_type == "INTEGER" else "TEXT"
+                    pg_type = PG_TYPES[column_type]
                     if key:
                         pg_type += " GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
                     elif required:
@@ -169,6 +246,8 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                         if value is not None and (
                             (column_type == "INTEGER" and type(value) is not int)
                             or (column_type == "TEXT" and not isinstance(value, str))
+                            or (column_type == "REAL" and type(value) is not float)
+                            or (column_type == "BLOB" and type(value) is not bytes)
                         ):
                             raise ValueError(
                                 f"{name}.{declared[index][0]}: SQLite 값이 선언된 형식과 다릅니다."
@@ -177,8 +256,12 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                         raise ValueError(
                             f"{name}: 기본 키는 양수여야 PostgreSQL identity로 옮길 수 있습니다."
                         )
-                    values = ", ".join(_literal(value) for value in row)
-                    sql.append(f"INSERT INTO {table} (" + ", ".join(names) + f") VALUES ({values});")
+                for start in range(0, len(rows), INSERT_BATCH):
+                    values = ",\n".join(
+                        "(" + ", ".join(_literal(value) for value in row) + ")"
+                        for row in rows[start:start + INSERT_BATCH]
+                    )
+                    sql.append(f"INSERT INTO {table} (" + ", ".join(names) + f") VALUES\n{values};")
                 if primary:
                     key_name = _identifier(primary[0][1])
                     sequence = 0
@@ -198,29 +281,24 @@ def compile_sqlite_snapshot(path: Path) -> SqliteSnapshot:
                     f"SELECT 1 / CASE WHEN (SELECT COUNT(*) FROM {table}) = {len(rows)} THEN 1 ELSE 0 END;"
                 )
                 if rows:
-                    # EXCEPT ALL compares a multiset: NULLs and duplicate counts
-                    # matter, while row ordering does not. Explicit casts also
-                    # handle empty-valued columns and BIGINT identity values.
-                    expected_rows = ", ".join(
-                        "(" + ", ".join(
-                            f"CAST({_literal(value)} AS {'BIGINT' if declared[index][1] == 'INTEGER' else 'TEXT'})"
-                            for index, value in enumerate(row)
-                        ) + ")" for row in rows
-                    )
+                    # Multiset digest: one SHA-256 per canonical row, sorted bytewise,
+                    # then hashed again. NULLs, duplicates and every value matter;
+                    # row order does not. Values are not repeated, so the bounded
+                    # SQL holds about twice as many rows as a literal comparison.
                     sql.append(
-                        "WITH expected (" + ", ".join(names) + ") AS (VALUES " + expected_rows + "), "
-                        f"actual AS (SELECT {', '.join(names)} FROM {table}) "
-                        "SELECT 1 / CASE WHEN NOT EXISTS "
-                        "((SELECT * FROM expected EXCEPT ALL SELECT * FROM actual) UNION ALL "
-                        "(SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)) THEN 1 ELSE 0 END;"
+                        "SELECT 1 / CASE WHEN (SELECT encode(sha256(convert_to(COALESCE("
+                        "string_agg(h, '' ORDER BY h COLLATE \"C\"), ''), 'UTF8')), 'hex') "
+                        f"FROM (SELECT encode(sha256(convert_to({_row_text(names, declared)}, 'UTF8')), 'hex') "
+                        f"AS h FROM {table}) AS r) = '{_rows_digest(rows)}' THEN 1 ELSE 0 END;"
                     )
+            sql.extend(indexes_sql)  # after the data: one index build per table
             result = "\n".join(sql) + "\n"
     except sqlite3.DatabaseError as exc:
         raise ValueError("SQLite 스냅샷을 읽지 못했습니다.") from exc
     if len(result.encode("utf-8")) > MAX_SQL_BYTES:
         raise ValueError("생성된 PostgreSQL 마이그레이션이 64 KiB 제한을 초과했습니다.")
-    if TRANSACTION_CONTROL.search(result):
-        raise ValueError("값에 SQL 마이그레이션 검사와 충돌하는 트랜잭션 키워드가 있습니다.")
+    if transaction_control(result):
+        raise ValueError("생성된 SQL이 트랜잭션 경계 검사를 통과하지 못했습니다.")
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError("SQLite 원본이 변환 중 변경됐습니다.")
     return SqliteSnapshot(digest, result, counts, schema)

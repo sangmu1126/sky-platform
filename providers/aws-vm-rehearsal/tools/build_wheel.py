@@ -289,8 +289,30 @@ def finalize(source, destination, descriptor):
     _write_final_wheel(Path(destination), values)
 
 
+def _require_build_backend(python):
+    """The offline build (--no-index --no-build-isolation) needs setuptools installed for --python.
+
+    pip's own output is discarded, so a missing backend would otherwise surface only
+    as an anonymous CalledProcessError.
+    """
+    result = subprocess.run(
+        [python, "-I", "-c", "import setuptools.build_meta"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=_environment(),
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Provider build backend unavailable: install setuptools>=69 for the --python interpreter "
+            "(the wheel is built offline without build isolation)"
+        )
+
+
 def build(project, output, *, python=sys.executable):
     python = _python(python)
+    _require_build_backend(python)
     project = Path(project).resolve(strict=True)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)

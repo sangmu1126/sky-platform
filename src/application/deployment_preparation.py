@@ -4,6 +4,7 @@ import hashlib
 import re
 from dataclasses import asdict
 
+from adapters.database.sqlite_snapshot import case_sensitive_identifiers
 from application.analysis import redact
 from application.deployment_core import MAX_UPLOAD, analyze, make_plan, source_digest
 from application.infrastructure import inspect_infrastructure, preflight_sqlite_conversion
@@ -135,6 +136,16 @@ class DeploymentPreparationService:
                                 "message": "SQLite 데이터 이전과 앱의 PostgreSQL 코드 변환·검증이 필요합니다.",
                             }
                         )
+                        mixed_case = case_sensitive_identifiers(conversion["schema"])
+                        if mixed_case:
+                            blockers.append(
+                                {
+                                    "code": "postgres_identifier_case_review",
+                                    "identifiers": mixed_case,
+                                    "message": "PostgreSQL은 따옴표 없는 이름을 소문자로 바꿉니다. 앱 SQL에서 "
+                                    "다음 이름을 큰따옴표로 정확히 감싸야 합니다: " + ", ".join(mixed_case)[:300],
+                                }
+                            )
                     except ValueError as error:
                         blockers.append(
                             {"code": "sqlite_conversion_unsupported", "message": redact(str(error))[:500]}
