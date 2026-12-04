@@ -553,3 +553,25 @@ def test_cdc_route_with_a_server_passfile_never_puts_the_password_in_sql(tmp_pat
 def test_cdc_route_row_limit_is_bounded(rows):
     with pytest.raises(ValueError, match="row limit"):
         replace(ROUTE, max_rows=rows)
+
+
+def test_relay_follow_is_registered_only_when_named_and_builds_a_worker_relay(tmp_path, monkeypatch):
+    assert "relay_follow_name" not in ROUTE.document()  # existing CDC composition_ref values are unchanged
+    for name in ("sky_lr_short", ROUTE.replication_name, 7):
+        with pytest.raises(ValueError, match="relay follow name"):
+            replace(ROUTE, relay_follow_name=name)
+    cdc_execution(monkeypatch)
+    route = replace(ROUTE, relay_follow_name="sky_lr_" + "7" * 16)
+    execution, registration, composer, materials = fixture(tmp_path, route=route)
+    assert registration.document()["continuous_sync"]["relay_follow_name"] == route.relay_follow_name
+    secret = DatabaseRuntimeSecretMaterial(ROUTE.replication_role, "replication-private-password")
+    with patch(
+        "adapters.database.environment_runtime_composer.ssl.create_default_context",
+        return_value=tls_context(),
+    ):
+        sync, _flow = composer(
+            execution, {**materials, "source_replication_database": secret}, guard=Mock(), journal=Mock()
+        )
+    assert sync.follow.relay is True and sync.follow.name == route.relay_follow_name
+    # The relay replaces the snapshot rollback: large or wide-schema data may stream.
+    assert sync.replication.chunking_allowed is True

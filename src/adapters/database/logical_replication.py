@@ -266,12 +266,14 @@ class PublisherConnection:
 
 
 class PostgresLogicalReplication:
+    relay = False  # True: the Sky worker applies changes (logical_relay), no subscription
+
     def __init__(self, source_connect, target_connect, *, name, publisher, clock=time.monotonic,
                  sleep=time.sleep, max_rows=100000, max_bytes=64 * 1024 * 1024, chunk_rows=CHUNK_ROWS,
                  parallel=4):
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise ValueError("Owned replication name sky_lr_<16 hex> required")
-        if not isinstance(publisher, PublisherConnection):
+        if not self.relay and not isinstance(publisher, PublisherConnection):
             raise TypeError("Typed publisher connection required")
         self.source_connect, self.target_connect = source_connect, target_connect
         self.name, self.publisher = name, publisher
@@ -286,6 +288,7 @@ class PostgresLogicalReplication:
         # A transport without a reverse follow sets this False: its recovery is the snapshot
         # refresh, which can only compare _digest-compatible (unchunked) table hashes.
         self.chunking_allowed = True
+        self.tracking = None  # incremental_verification.ChangeTracking between prepare and barrier
 
     # ---------- read-only checks ----------
     def _source_facts(self, db):
@@ -318,25 +321,9 @@ class PostgresLogicalReplication:
                               (self.name,)).fetchone()[0]
         return major, can_subscribe, existing
 
-    def _check(self, src, dst, guard, *, require_empty=True):
-        problems = []
-        s_major, wal_level, can_replicate, free_slots, s_existing, wal_keep_limit = self._source_facts(src)
-        t_major, can_subscribe, t_existing = self._target_facts(dst)
-        if min(s_major, t_major) < MIN_MAJOR:
-            problems.append(f"PostgreSQL {MIN_MAJOR}+ required on both sides")
-        if wal_level != "logical":
-            problems.append("source wal_level must be logical (RDS: rds.logical_replication=1 and reboot)")
-        if not can_replicate:
-            problems.append("source role needs REPLICATION (RDS: rds_replication)")
-        if free_slots < 1:
-            problems.append("source has no free replication slot")
-        if s_existing or t_existing:
-            problems.append("replication objects with this name already exist; run cleanup")
-        if not can_subscribe:
-            problems.append("target role needs pg_create_subscription")
-        guard()
-        source_tables = replication_inventory(src, guard=guard)
-        target_tables = replication_inventory(dst, guard=guard)
+    def _subscriber_problems(self, src, dst, source_tables, can_subscribe):
+        """Checks for the native subscription path; the relay replaces them with its own."""
+        problems = [] if can_subscribe else ["target role needs pg_create_subscription"]
         # The subscriber authenticates as the dedicated publisher.user, not as Sky's role.
         role = src.execute(
             """SELECT r.rolcanlogin, r.rolsuper OR r.rolreplication OR EXISTS(SELECT 1 FROM pg_roles g
@@ -352,6 +339,26 @@ class PostgresLogicalReplication:
                 (self.publisher.user, sql.Identifier("public", t).as_string(src))).fetchone()[0]]
             if unreadable:
                 problems.append("subscription role cannot SELECT: " + ", ".join(unreadable))
+        return problems
+
+    def _check(self, src, dst, guard, *, require_empty=True):
+        problems = []
+        s_major, wal_level, can_replicate, free_slots, s_existing, wal_keep_limit = self._source_facts(src)
+        t_major, can_subscribe, t_existing = self._target_facts(dst)
+        if min(s_major, t_major) < MIN_MAJOR:
+            problems.append(f"PostgreSQL {MIN_MAJOR}+ required on both sides")
+        if wal_level != "logical":
+            problems.append("source wal_level must be logical (RDS: rds.logical_replication=1 and reboot)")
+        if not can_replicate:
+            problems.append("source role needs REPLICATION (RDS: rds_replication)")
+        if free_slots < 1:
+            problems.append("source has no free replication slot")
+        if s_existing or t_existing:
+            problems.append("replication objects with this name already exist; run cleanup")
+        guard()
+        source_tables = replication_inventory(src, guard=guard)
+        target_tables = replication_inventory(dst, guard=guard)
+        problems += self._subscriber_problems(src, dst, source_tables, can_subscribe)
         if source_tables != target_tables:
             problems.append("target schema differs from source")
         names = replicated_tables(source_tables)
@@ -525,7 +532,7 @@ class PostgresLogicalReplication:
             return {"name": self.name, "slot": False, "risk": "none", "reasons": []}
         active, wal_status, retained, lag, safe, age, mode = row
         reasons = []
-        if not active:
+        if not active and not self.relay:  # a relay slot is only active while a pump runs
             reasons.append("subscriber not connected; source keeps WAL for it")
         if wal_status in {"unreserved", "lost"}:
             reasons.append(f"slot wal_status={wal_status}: required WAL may be removed")
@@ -545,6 +552,65 @@ class PostgresLogicalReplication:
             if self.clock() >= deadline:
                 raise TimeoutError("Initial table synchronization did not finish")
             self.sleep(interval)
+
+    def prepare_verification(self, *, guard):
+        """Online, before the fence: track changes and hash once, so the barrier hashes only what changed.
+
+        Falls back to the full comparison (and says why) when either server cannot hold a
+        tracking slot. The tracking objects are removed by cleanup().
+        """
+        from adapters.database.incremental_verification import ChangeTracking
+
+        if self.tracking is not None:
+            self.tracking.remove(guard)
+            self.tracking = None
+        tracking = ChangeTracking(self)
+        report = tracking.prepare(guard)
+        if report["verification"] == "incremental":
+            self.tracking = tracking
+        return report
+
+    def _plan(self, src, tables, guard):
+        if self.tracking is not None:
+            return self.tracking.chunks  # fixed online; rows added since fall into a range by key
+        return _chunk_plan(src, tables, self.chunk_rows, guard, self.max_bytes if self.chunking_allowed else None)
+
+    def _compare(self, src, dst, tables, chunks, guard):
+        """(source, target) table digests with nothing applying on the target."""
+        if self.tracking is not None:
+            result = self.tracking.compare(src, dst, tables, guard)
+            if result is not None:
+                return result
+            chunks = _chunk_plan(src, tables, self.chunk_rows, guard,
+                                 self.max_bytes if self.chunking_allowed else None)
+        # Both servers hash concurrently; the pause is max(source, target), not the sum.
+        # The caller's guard may own a state-DB connection, so only this thread calls it.
+        guard()
+        plain = [table for table in tables if table not in chunks]
+        sides = (("source", self.source_connect), ("target", self.target_connect))
+        with ThreadPoolExecutor(max_workers=1 + 2 * self.parallel) as pool:
+            pending = pool.submit(_server_digests, dst, plain, self.max_rows, self.max_bytes, lambda: None)
+            # Large tables: contiguous key-range groups on extra connections per side.
+            work = {
+                (side, table): [
+                    pool.submit(_range_group_digests, connect, table, group)
+                    for group in _groups(_ranges(bounds), self.parallel)
+                ]
+                for side, connect in sides
+                for table, bounds in chunks.items()
+            }
+            digests = _server_digests(src, plain, self.max_rows, self.max_bytes, guard)
+            replicated = pending.result()
+            for (side, table), futures in work.items():
+                guard()
+                rows, digest = _combine([part for future in futures for part in future.result()])
+                if rows > self.max_rows:
+                    raise ValueError("Replication verification row/byte limit exceeded")
+                (digests if side == "source" else replicated)[table] = {"rows": rows, "sha256": digest}
+        guard()
+        if sum(item["rows"] for item in digests.values()) > self.max_rows:
+            raise ValueError("Replication verification row/byte limit exceeded")
+        return digests, replicated
 
     def barrier(self, *, guard, writes_fenced, timeout=60.0, interval=0.1, catch_up=2.0):
         """Drain, verify and remove replication after the caller fenced source writes.
@@ -568,8 +634,7 @@ class PostgresLogicalReplication:
             barrier_lsn = src.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
             tables = replicated_tables(replication_inventory(src, guard=guard))
             # Writes are fenced, so split points chosen now are stable for every attempt.
-            chunks = _chunk_plan(src, tables, self.chunk_rows, guard,
-                                 self.max_bytes if self.chunking_allowed else None)
+            chunks = self._plan(src, tables, guard)
             if chunks and not self.chunking_allowed:
                 # Grew past the snapshot-recoverable size after check_recoverable(): a chunked
                 # digest would make rollback impossible. Refuse rather than cut over.
@@ -606,34 +671,7 @@ class PostgresLogicalReplication:
                         raise TimeoutError("Subscription apply worker did not stop")
                     self.sleep(min(interval, 0.02))
                 stopped = self.clock()
-                # Both servers hash concurrently; the pause is max(source, target), not the sum.
-                # The caller's guard may own a state-DB connection, so only this thread calls it.
-                guard()
-                plain = [table for table in tables if table not in chunks]
-                sides = (("source", self.source_connect), ("target", self.target_connect))
-                with ThreadPoolExecutor(max_workers=1 + 2 * self.parallel) as pool:
-                    pending = pool.submit(
-                        _server_digests, dst, plain, self.max_rows, self.max_bytes, lambda: None)
-                    # Large tables: contiguous key-range groups on extra connections per side.
-                    work = {
-                        (side, table): [
-                            pool.submit(_range_group_digests, connect, table, group)
-                            for group in _groups(_ranges(bounds), self.parallel)
-                        ]
-                        for side, connect in sides
-                        for table, bounds in chunks.items()
-                    }
-                    digests = _server_digests(src, plain, self.max_rows, self.max_bytes, guard)
-                    replicated = pending.result()
-                    for (side, table), futures in work.items():
-                        guard()
-                        rows, digest = _combine([part for future in futures for part in future.result()])
-                        if rows > self.max_rows:
-                            raise ValueError("Replication verification row/byte limit exceeded")
-                        (digests if side == "source" else replicated)[table] = {"rows": rows, "sha256": digest}
-                guard()
-                if sum(item["rows"] for item in digests.values()) > self.max_rows:
-                    raise ValueError("Replication verification row/byte limit exceeded")
+                digests, replicated = self._compare(src, dst, tables, chunks, guard)
                 differing = [table for table in tables if replicated[table] != digests[table]]
                 if not differing:
                     break
@@ -649,6 +687,9 @@ class PostgresLogicalReplication:
                 restart_owned_sequences(dst, sequences, guard=guard)
             dst.autocommit = True
             verified = self.clock()
+        verification = self._verification()
+        if self.tracking is not None:
+            verification["tracking_removed"] = self._remove_tracking(guard)
         removed = self.cleanup(guard=guard)
         return {
             "verified_scope": "logical_replication_drained", "name": self.name, "barrier_lsn": barrier_lsn,
@@ -657,9 +698,21 @@ class PostgresLogicalReplication:
             "catch_up_seconds": round(caught_up - started, 3),
             "phases": {"catch_up": round(caught_up - started, 3), "stop_apply": round(stopped - caught_up, 3),
                        "verify": round(compared - stopped, 3), "sequences": round(verified - compared, 3),
-                       "attempts": attempts},
+                       "attempts": attempts, "verification": verification},
             "replication_removed": removed, "routing_changed": False,
         }
+
+    def _verification(self):
+        last = getattr(self.tracking, "last", None)
+        return {"mode": "incremental", **last} if last else {"mode": "full"}
+
+    def _remove_tracking(self, guard):
+        from adapters.database.incremental_verification import ChangeTracking
+
+        # Also after a restart: the tracking objects are found by name, not by memory.
+        removed = (self.tracking or ChangeTracking(self)).remove(guard)
+        self.tracking = None
+        return removed
 
     def cleanup(self, *, guard, timeout=30.0, interval=0.1, only=None):
         """Remove owned subscription, slot and publication; safe to repeat.
@@ -667,6 +720,8 @@ class PostgresLogicalReplication:
         only: restrict to object kinds a failed start() itself created.
         """
         kinds = {"subscription", "slot", "publication"} if only is None else set(only)
+        if only is None:  # tracking objects are reported by the barrier, not as replication objects
+            self._remove_tracking(guard)
         removed = []
         guard()
         with self.target_connect() as dst:

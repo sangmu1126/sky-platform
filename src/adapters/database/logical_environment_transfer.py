@@ -16,6 +16,13 @@ Without a follow, reverse recovery reuses the snapshot refresh: the drained
 baseline has the same table digest, so the old source is overwritten only if
 unchanged.
 
+The reverse follow is either a native subscription (follow_publisher: the old
+source server reaches the new primary) or a worker relay (follow_relay=True:
+logical_relay, for an old source such as RDS that cannot reach the new primary
+or hold its CA file). A relay only moves while someone pumps it: maintain() is
+the periodic call, and prepare_write_pause(reverse=True) drains its backlog
+before a rollback fences writers, so the pause covers only the last changes.
+
 While a follow runs, the primary holds a replication slot that retains WAL until
 the standby confirms it. retire_follow() removes it when the recovery window ends.
 """
@@ -25,6 +32,7 @@ from contextlib import contextmanager
 from psycopg import sql
 
 from adapters.database.environment_transfer import PostgresEnvironmentTransfer
+from adapters.database.logical_relay import PostgresRelayedReplication
 from adapters.database.logical_replication import PostgresLogicalReplication, PublisherConnection
 from adapters.database.promotion_copy import _inventory
 from adapters.database.replication_schema import replicated_tables, replication_inventory, schema_digest
@@ -48,6 +56,7 @@ class PostgresLogicalEnvironmentTransfer:
         *,
         follow_publisher=None,
         follow_name=None,
+        follow_relay=False,
         ready_timeout=600.0,
         barrier_timeout=60.0,
         max_rows=None,
@@ -59,8 +68,15 @@ class PostgresLogicalEnvironmentTransfer:
             raise TypeError("Typed publisher connection required")
         if transport.transfer.policy.method != "cdc":
             raise ValueError("Logical replication requires an approved continuous-sync registration")
-        if (follow_publisher is None) != (follow_name is None) or follow_name == name:
-            raise ValueError("A follow needs its own publisher route and distinct replication name")
+        if type(follow_relay) is not bool:
+            raise ValueError("Explicit follow mode required")
+        routed = (
+            follow_publisher is None and follow_name is not None
+            if follow_relay
+            else (follow_publisher is None) == (follow_name is None)
+        )
+        if not routed or (follow_name is not None and follow_name == name):
+            raise ValueError("A follow needs one route (publisher or relay) and a distinct replication name")
         if follow_publisher is not None and not isinstance(follow_publisher, PublisherConnection):
             raise TypeError("Typed follow publisher connection required")
         self.transport, self.transfer = transport, transport.transfer
@@ -73,11 +89,13 @@ class PostgresLogicalEnvironmentTransfer:
             raise ValueError("Bounded continuous-sync row limit required")
         limits = {"max_rows": rows, "max_bytes": transport.max_bytes}
         self.replication = PostgresLogicalReplication(source, target, name=name, publisher=publisher, **limits)
-        self.follow = (
-            PostgresLogicalReplication(target, source, name=follow_name, publisher=follow_publisher, **limits)
-            if follow_publisher is not None
-            else None
-        )
+        if follow_relay:
+            self.follow = PostgresRelayedReplication(target, source, name=follow_name, **limits)
+        elif follow_publisher is not None:
+            self.follow = PostgresLogicalReplication(
+                target, source, name=follow_name, publisher=follow_publisher, **limits)
+        else:
+            self.follow = None
         if self.follow is None:
             self.replication.chunking_allowed = False
 
@@ -297,6 +315,36 @@ class PostgresLogicalEnvironmentTransfer:
             if due else None
         )
         return result
+
+    def _relay_running(self, guard):
+        return self.follow is not None and self.follow.relay and self.follow.status(guard=guard)["ready"]
+
+    def prepare_write_pause(self, transfer, *, guard, reverse):
+        """Online work before a cutover fences writers; keeps the bounded pause short.
+
+        reverse: drain a running relay follow while the new primary still serves
+        writes, so the rollback barrier only relays what arrives after the fence.
+        Both directions: start change tracking and hash every table once
+        (incremental_verification), so the barrier hashes only what changed since.
+        """
+        if type(reverse) is not bool:
+            raise ValueError("Explicit transfer direction required")
+        self._registered(transfer, guard)
+        active = self.follow if reverse else self.replication
+        if active is None or not active.status(guard=guard)["ready"]:
+            return {"relay": None, "verification": None}  # nothing streaming in this direction
+        relayed = active.pump(guard=guard) if active.relay else None
+        # Hash online once; the barrier then re-hashes only what changes until the fence.
+        return {"relay": relayed, "verification": active.prepare_verification(guard=guard)}
+
+    def maintain(self, transfer, *, guard):
+        """Periodic call while a stream or follow runs: pump a relay follow, then report health.
+
+        Never retires or repairs anything; the recommendation stays manual.
+        """
+        self._registered(transfer, guard)
+        relayed = self.follow.pump(guard=guard) if self._relay_running(guard) else None
+        return {**self.health(transfer, guard=guard), "relay": relayed}
 
     def retire_follow(self, transfer, *, guard):
         """End the recovery window: stop the standby from following and free the primary's slot."""

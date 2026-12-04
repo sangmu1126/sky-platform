@@ -197,3 +197,34 @@ def test_continuous_transport_without_a_recoverability_check_cannot_cut_over():
     with pytest.raises(ValueError, match="prove rollback"):
         flow.promote(spec, streaming)
     assert not events and not traffic.closed
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_online_preparation_runs_before_any_fence_and_its_failure_refuses(reverse):
+    spec, _, baseline, _, _, traffic, events, now = fixture()
+    spec = replace(spec, policy=replace(spec.policy, method="cdc"))
+    source, target = Fence(spec.source), Fence(spec.target)
+    transport = Mock(transfer=spec, continuous_sync=True)
+    transport.prepare_write_pause.side_effect = RuntimeError("relay could not drain")
+    flow = EnvironmentDatabaseCutover(
+        spec,
+        transport,
+        source,
+        target,
+        traffic,
+        guard=lambda: None,
+        journal=events.append,
+        clock=lambda: now[0],
+    )
+    scope = "logical_replication_drained" if reverse else "logical_replication_streaming"
+    current = {
+        **baseline,
+        **{key: spec.document()[key] for key in ("plan_id", "source", "target")},
+        "verified_scope": scope,
+    }
+    with pytest.raises(RuntimeError, match="drain"):
+        (flow.rollback if reverse else flow.promote)(spec, current)
+    assert not events and not traffic.closed and source.enabled and target.enabled
+    assert transport.prepare_write_pause.call_args.kwargs["reverse"] is reverse
+    if not reverse:  # recoverability is proven first
+        assert [name for name, *_ in transport.mock_calls][:2] == ["check_recoverable", "prepare_write_pause"]

@@ -127,7 +127,20 @@ class EnvironmentDatabaseCutover(DatabaseCutover):
                 raise ValueError("Continuous-sync transport must prove rollback is possible before cutover")
             self._external_guard()
             check(transfer, guard=self._external_guard)
+            self._prepare(transfer, reverse=False)
         return self._run_bounded(super().promote, transfer, baseline)
 
     def rollback(self, transfer, final_baseline):
+        if self.continuous_sync:
+            self._prepare(transfer, reverse=True)
         return self._run_bounded(super().rollback, transfer, final_baseline)
+
+    def _prepare(self, transfer, *, reverse):
+        # Online, outside the budget: work the transport can do while writers still run
+        # (for example draining a relayed follow) so the fenced pause only covers the tail.
+        prepare = getattr(self.sync.transport, "prepare_write_pause", None)
+        if callable(prepare):
+            if transfer != self.transfer:
+                raise ValueError("Exact serial environment cutover registration required")
+            self._external_guard()
+            prepare(transfer, guard=self._external_guard, reverse=reverse)

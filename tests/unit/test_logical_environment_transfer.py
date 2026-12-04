@@ -168,3 +168,86 @@ def test_stream_row_limit_cannot_drop_below_the_snapshot_limit_or_exceed_the_cap
     with pytest.raises(ValueError, match="row limit"):
         PostgresLogicalEnvironmentTransfer(logical.transport, publisher, FORWARD, max_rows=rows)
     assert PostgresLogicalEnvironmentTransfer(logical.transport, publisher, FORWARD, max_rows=2_000_000)
+
+
+def relay_setup(setup):
+    plan, logical, _ = setup
+    relayed = PostgresLogicalEnvironmentTransfer(
+        logical.transport, logical.replication_publisher, FORWARD, follow_name=REVERSE, follow_relay=True
+    )
+    assert relayed.follow.relay is True and relayed.follow.name == REVERSE
+    assert (
+        relayed.follow.source_connect is not relayed.replication.source_connect
+    )  # new primary -> old source
+    relayed.replication = replication(FORWARD)
+    relayed.replication.relay = False
+    relayed.replication.prepare_verification.return_value = {"verification": "incremental"}
+    relayed.follow = replication(REVERSE)
+    relayed.follow.prepare_verification.return_value = {"verification": "full", "reasons": ["target: x"]}
+    relayed.follow.relay = True
+    relayed.follow.status.return_value = {"ready": True, "apply_workers": 0, "relay": True}
+    relayed.follow.pump.return_value = {"transactions": 3, "changes": 7, "applied_lsn": "0/10"}
+    relayed.replication.health.return_value = {"slot": False}
+    relayed.follow.health.return_value = {"slot": True, "mode": "follow", "age_seconds": 5, "risk": "ok"}
+    relayed._schema = logical._schema
+    return plan, relayed
+
+
+def test_relay_follow_needs_its_own_name_and_no_subscription_route(setup):
+    _, logical, _ = setup
+    publisher = PublisherConnection("h", 5432, "d", "u", "p", "/c")
+    for options in (
+        {"follow_relay": True},  # no name
+        {"follow_relay": True, "follow_name": REVERSE, "follow_publisher": publisher},  # two routes
+        {"follow_relay": True, "follow_name": FORWARD},  # same name as the forward stream
+        {"follow_relay": "yes", "follow_name": REVERSE},
+    ):
+        with pytest.raises(ValueError, match="follow"):
+            PostgresLogicalEnvironmentTransfer(logical.transport, publisher, FORWARD, **options)
+
+
+@pytest.fixture
+def relayed(setup):
+    _, logical, _ = setup
+    logical.replication_publisher = PublisherConnection(
+        "source.test", 5432, "app", "sky_repl_x", "pw", "/ca.pem"
+    )
+    return relay_setup(setup)
+
+
+def test_rollback_preparation_drains_a_running_relay_online(relayed):
+    plan, logical = relayed
+    forward = logical.prepare_write_pause(plan, guard=lambda: None, reverse=False)
+    assert forward == {"relay": None, "verification": {"verification": "incremental"}}
+    logical.follow.pump.assert_not_called()  # forward cutover: nothing to drain
+    logical.follow.prepare_verification.assert_not_called()
+    back = logical.prepare_write_pause(plan, guard=lambda: None, reverse=True)
+    assert back["relay"]["transactions"] == 3 and back["verification"]["verification"] == "full"
+    logical.follow.status.return_value = {"ready": False, "apply_workers": 0, "relay": True}
+    logical.follow.pump.reset_mock()
+    idle = logical.prepare_write_pause(plan, guard=lambda: None, reverse=True)
+    assert idle == {"relay": None, "verification": None}
+    logical.follow.pump.assert_not_called()  # no relay running (before cutover or after retirement)
+    with pytest.raises(ValueError, match="direction"):
+        logical.prepare_write_pause(plan, guard=lambda: None, reverse=None)
+
+
+def test_maintain_pumps_the_relay_and_reports_health_without_retiring(relayed):
+    plan, logical = relayed
+    state = logical.maintain(plan, guard=lambda: None)
+    assert state["relay"]["changes"] == 7 and state["reverse"]["risk"] == "ok"
+    assert state["recommendation"] is None
+    logical.follow.health.return_value = {"slot": True, "mode": "follow", "age_seconds": 10**9, "risk": "ok"}
+    due = logical.maintain(plan, guard=lambda: None)
+    assert due["recommendation"]["directions"] == ["reverse"] and due["recommendation"]["automatic"] is False
+    logical.follow.cleanup.assert_not_called()
+    logical.replication.cleanup.assert_not_called()
+
+
+def test_a_native_follow_is_maintained_by_postgres_not_pumped(setup):
+    plan, logical, _ = setup
+    logical.follow.relay = False
+    logical.replication.health.return_value = {"slot": False}
+    logical.follow.health.return_value = {"slot": True, "mode": "follow", "age_seconds": 1, "risk": "ok"}
+    assert logical.maintain(plan, guard=lambda: None)["relay"] is None
+    logical.follow.pump.assert_not_called()

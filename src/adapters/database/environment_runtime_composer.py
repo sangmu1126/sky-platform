@@ -66,11 +66,13 @@ _REPLICATION_ROLE = re.compile(r"sky_repl_[a-f0-9]{8,32}\Z")
 
 @dataclass(frozen=True)
 class RegisteredContinuousSyncRoute:
-    """How the target VM PostgreSQL server subscribes to the source RDS (forward only).
+    """How the target VM PostgreSQL server subscribes to the source RDS.
 
     The subscriber connects to the registered RDS hostname with verify-full, using
     a CA bundle at ``target_server_ca_path`` on the VM database server itself.
-    RDS -> VM reverse follow is not registered: RDS rarely reaches a private VM.
+    RDS rarely reaches a private VM and cannot hold a CA file, so the optional
+    reverse follow (VM -> RDS after cutover) is a worker relay, not a subscription:
+    ``relay_follow_name`` registers it (see logical_relay).
     """
 
     publisher_port: int
@@ -82,6 +84,8 @@ class RegisteredContinuousSyncRoute:
     target_server_passfile: str | None = None
     # Stream verification is chunked server-side; the snapshot fallback keeps its own limit.
     max_rows: int = 1_000_000
+    # Reverse follow relayed by the worker; without it rollback is the snapshot copy.
+    relay_follow_name: str | None = None
 
     def __post_init__(self):
         if type(self.publisher_port) is not int or not 1 <= self.publisher_port <= 65535:
@@ -104,6 +108,18 @@ class RegisteredContinuousSyncRoute:
             raise ValueError("Absolute passfile path on the target database server required")
         if type(self.max_rows) is not int or not 100_000 <= self.max_rows <= 10_000_000:
             raise ValueError("Bounded continuous-sync row limit required")
+        if self.relay_follow_name is not None and (
+            not isinstance(self.relay_follow_name, str)
+            or not _REPLICATION_NAME.fullmatch(self.relay_follow_name)
+            or self.relay_follow_name == self.replication_name
+        ):
+            raise ValueError("Distinct owned relay follow name required")
+
+    def document(self):
+        value = asdict(self)
+        if value["relay_follow_name"] is None:  # absent key keeps existing composition_ref values
+            del value["relay_follow_name"]
+        return value
 
 
 def _private_address(value):
@@ -383,7 +399,7 @@ class RegisteredEnvironmentRuntimeComposition:
             "max_bytes": self.max_bytes,
         }
         if self.continuous_sync is not None:  # absent key keeps existing composition_ref values
-            value["continuous_sync"] = asdict(self.continuous_sync)
+            value["continuous_sync"] = self.continuous_sync.document()
         digest = hashlib.sha256(
             json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         ).hexdigest()
@@ -690,6 +706,8 @@ class RegisteredAwsVmEnvironmentRuntimeComposer:
                     passfile=route.target_server_passfile,
                 ),
                 route.replication_name,
+                follow_name=route.relay_follow_name,
+                follow_relay=route.relay_follow_name is not None,
                 max_rows=route.max_rows,
             )
         flow = EnvironmentDatabaseCutover(
