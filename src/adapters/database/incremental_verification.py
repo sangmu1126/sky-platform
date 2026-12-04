@@ -16,15 +16,24 @@ So the result equals a full comparison with the same chunk boundaries. When
 either server cannot hold a tracking slot (wal_level, privilege, free slot) the
 barrier keeps the full comparison.
 
-Granularity: tables above TRACK_ROWS are hashed in chunks of that size, so the
-pause scales with the number of chunks the last writes touched. Writes spread
-uniformly over every chunk gain nothing (each chunk is recomputed). Chunked
-hashes are not the snapshot path's format, so this mode requires a follow
-(chunking_allowed); without one the data is small and the full hash is cheap.
+Granularity: tables above TRACK_ROWS are hashed online in chunks of that size.
+At the barrier each chunked table takes the cheaper of two exact paths:
+- re-hash the chunks the changed keys fall in (cheap when writes cluster, for
+  example on recent rows), or
+- look up only the changed keys on both sides and compare those rows; every
+  other row is covered by the online chunk hashes (equal then, untouched
+  since). Cheap when few keys are spread over many chunks.
+More than KEY_ROWS changed keys, or a TRUNCATE, always re-hashes chunks. The reported table hash
+is then a verification receipt (sky-incremental-v1 over the online chunk hashes
+and the changed rows), not a content hash. Chunked hashes are not the snapshot
+path's format, so this mode requires a follow (chunking_allowed); without one
+the data is small and the full hash is cheap.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 from psycopg import sql
@@ -42,6 +51,9 @@ from adapters.database.replication_schema import replicated_tables, replication_
 
 SUFFIX = "_v"
 TRACK_ROWS = 10_000
+KEY_ROWS = 50_000  # per table: compare changed rows directly up to this many keys
+KEY_COST = 10  # one key lookup costs about as much as hashing this many rows of a chunk
+_KEY_BATCH = 1_000
 MAX_DIRTY_KEYS = 200_000  # per table; beyond this the whole table is recomputed
 _MAP_BATCH = 500
 _SESSION = (
@@ -144,6 +156,47 @@ def _chunk_indexes(db, table, bounds, keys):
     return found
 
 
+def _row_hashes(connect, table, keys, count):
+    """(rows or None, {key text tuple: row hash}) for the given keys on one server; missing keys are absent."""
+    result = {}
+    with connect() as db:
+        db.autocommit = True
+        with db.transaction():
+            db.execute("SET LOCAL TIME ZONE 'UTC'")
+            db.execute("SET LOCAL datestyle='ISO, YMD'")
+            # Few keys out of many rows: look each up through the primary key index.
+            for setting in ("enable_seqscan", "enable_hashjoin", "enable_mergejoin"):
+                db.execute(f"SET LOCAL {setting} = off")
+            columns = key_columns(db, table)
+            names = sql.SQL(", ").join(sql.Identifier(name) for name, _, _ in columns)
+            texts = sql.SQL(", ").join(sql.SQL("t.{}::text").format(sql.Identifier(name)) for name, _, _ in columns)
+            keys = sorted(keys)
+            for start in range(0, len(keys), _KEY_BATCH):
+                values = sql.SQL(", ").join(
+                    sql.SQL("({})").format(sql.SQL(", ").join(
+                        sql.SQL("CAST({} AS {})").format(sql.Literal(value), sql.SQL(kind))
+                        for value, (_, kind, _) in zip(key, columns)))
+                    for key in keys[start:start + _KEY_BATCH])
+                for row in db.execute(sql.SQL(
+                    "SELECT {}, encode(sha256(convert_to(row_to_json(t)::text, 'UTF8')), 'hex') FROM {} t "
+                    "WHERE ({}) IN (VALUES {})"
+                ).format(texts, sql.Identifier("public", table), names, values)).fetchall():
+                    result[tuple(row[:-1])] = row[-1]
+            for setting in ("enable_seqscan", "enable_hashjoin", "enable_mergejoin"):
+                db.execute(f"SET LOCAL {setting} = on")
+            rows = db.execute(sql.SQL("SELECT count(*) FROM {}").format(
+                sql.Identifier("public", table))).fetchone()[0] if count else None
+    return rows, result
+
+
+def _receipt(parts, rows):
+    digest = hashlib.sha256(b"sky-incremental-v1")
+    digest.update(bytes.fromhex(combine(parts)[1]))
+    for key, value in sorted(rows.items()):
+        digest.update(json.dumps([list(key), value]).encode())
+    return digest.hexdigest()
+
+
 class ChangeTracking:
     """Online hashes plus tracking slots for one replication; owned by its barrier."""
 
@@ -152,6 +205,7 @@ class ChangeTracking:
         self.slot = replication.name + SUFFIX
         self.target_publication = replication.name + SUFFIX
         self.tables, self.plain, self.chunks, self.parts = [], {}, {}, {}
+        self.keys = {}  # changed keys per chunked table since the online hash (kept across barrier retries)
 
     # The objects live only between prepare() and the barrier's cleanup.
     def _create(self, src, dst, tables):
@@ -205,7 +259,8 @@ class ChangeTracking:
             # Hashes strictly after both slots exist: any later change is reported by a slot.
             with r.source_connect() as src, r.target_connect() as dst:
                 src.autocommit = dst.autocommit = True
-                self.chunks = chunk_plan(src, self.tables, min(r.chunk_rows, TRACK_ROWS), guard, r.max_bytes)
+                self.chunk_size = min(r.chunk_rows, TRACK_ROWS)
+                self.chunks = chunk_plan(src, self.tables, self.chunk_size, guard, r.max_bytes)
                 plain = [table for table in self.tables if table not in self.chunks]
                 self.plain, self.parts = self._hash(src, dst, plain,
                                                     {t: ranges(b) for t, b in self.chunks.items()}, guard)
@@ -249,15 +304,27 @@ class ChangeTracking:
                     dirty.setdefault(table, set()).update(keys)
         plain = [t for t in self.tables if t not in self.chunks and (
             t in dirty or self.plain["source"][t] != self.plain["target"][t])]
-        redo = {}
+        redo, by_key = {}, []
         for table, bounds in self.chunks.items():
             spans = ranges(bounds)
-            if dirty.get(table) is ALL:
+            previous = self.keys.get(table, set())
+            if dirty.get(table) is ALL or previous is ALL:
+                self.keys[table] = ALL
+            else:
+                self.keys[table] = previous | dirty.get(table, set())
+            changed = self.keys[table]
+            differing = {i for i, (a, b) in enumerate(zip(self.parts["source", table], self.parts["target", table]))
+                         if a != b}
+            if changed is ALL:
                 indexes = set(range(len(spans)))
             else:
-                indexes = _chunk_indexes(src, table, bounds, dirty.get(table, ()))
-                indexes |= {i for i, (a, b) in enumerate(zip(self.parts["source", table], self.parts["target", table]))
-                            if a != b}
+                touched = _chunk_indexes(src, table, bounds, changed)
+                # Cheaper of re-hashing the touched chunks or looking up every changed key.
+                if len(changed) > KEY_ROWS or len(touched) * self.chunk_size <= len(changed) * KEY_COST:
+                    indexes = touched | differing
+                else:
+                    indexes = differing  # changed rows are compared key by key below
+                    by_key.append(table)
             redo[table] = sorted(indexes)
         fresh, parts = self._hash(src, dst, plain, {t: [ranges(self.chunks[t])[i] for i in redo[t]]
                                                     for t in self.chunks}, guard)
@@ -266,16 +333,32 @@ class ChangeTracking:
             for table, indexes in redo.items():
                 for index, part in zip(indexes, parts.get((side, table), [])):
                     self.parts[side, table][index] = part
+        compared = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for table in by_key:
+                guard()
+                keys = self.keys[table]
+                pending = pool.submit(_row_hashes, r.target_connect, table, keys, False)
+                source = _row_hashes(r.source_connect, table, keys, True)
+                target = pending.result()
+                # Row counts are equal whenever the receipts are (cached chunks equal, changed keys equal).
+                compared[table] = (source, (source[0], target[1]))
         digests, replicated = {}, {}
-        for side, result in (("source", digests), ("target", replicated)):
+        for index, (side, result) in enumerate((("source", digests), ("target", replicated))):
             result.update(self.plain[side])
             for table in self.chunks:
-                rows, digest = combine(self.parts[side, table])
-                result[table] = {"rows": rows, "sha256": digest}
+                if table in compared:
+                    rows, hashes = compared[table][index]
+                    result[table] = {"rows": rows, "sha256": _receipt(self.parts[side, table], hashes)}
+                else:
+                    rows, digest = combine(self.parts[side, table])
+                    result[table] = {"rows": rows, "sha256": digest}
         if any(item["rows"] > r.max_rows for item in digests.values()) or (
                 sum(item["rows"] for item in digests.values()) > r.max_rows):
             raise ValueError("Replication verification row/byte limit exceeded")
         self.last = {"recomputed_tables": len(plain), "recomputed_chunks": sum(map(len, redo.values())),
                      "cached_chunks": sum(len(self.parts["source", t]) for t in self.chunks)
-                     - sum(map(len, redo.values()))}
+                     - sum(map(len, redo.values())),
+                     "key_verified_tables": len(compared),
+                     "compared_keys": sum(len(self.keys[t]) for t in compared)}
         return digests, replicated

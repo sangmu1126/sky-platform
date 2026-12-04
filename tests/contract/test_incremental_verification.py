@@ -40,28 +40,52 @@ def chunked(logical):
     assert _tracking_objects(connects) == [(0, 0), (0, 0)]
 
 
-def test_barrier_rehashes_only_touched_chunks_and_equals_a_full_hash(chunked):
-    plan, streaming, connects, baseline = chunked
-    prepared = streaming.prepare_write_pause(plan, guard=lambda: None, reverse=False)
-    assert prepared["verification"] == {"verification": "incremental", "tables": 1, "chunks": 20}
-    bounds = streaming.replication.tracking.chunks["scores"]
+def _touch(connects):
     with connects[0]() as db:  # writes keep arriving until the fence
         db.execute("UPDATE scores SET score = -1 WHERE id = 10")
         db.execute("DELETE FROM scores WHERE id = 500")
         db.execute("INSERT INTO scores VALUES (5000, 1)")
+
+
+def _equal(connects):
+    with connects[0]() as source, connects[1]() as target:
+        query = "SELECT * FROM scores ORDER BY id"
+        return source.execute(query).fetchall() == target.execute(query).fetchall()
+
+
+def test_barrier_compares_only_the_changed_rows(chunked):
+    plan, streaming, connects, baseline = chunked
+    prepared = streaming.prepare_write_pause(plan, guard=lambda: None, reverse=False)
+    assert prepared["verification"] == {"verification": "incremental", "tables": 1, "chunks": 20}
+    _touch(connects)
     final = streaming.refresh(plan, expected_destination=baseline, guard=lambda: None)
     verification = final["replication"]["phases"]["verification"]
     assert verification == {
         "mode": "incremental",
         "recomputed_tables": 0,
-        "recomputed_chunks": 3,
-        "cached_chunks": 17,
+        "recomputed_chunks": 0,
+        "cached_chunks": 20,
+        "key_verified_tables": 1,
+        "compared_keys": 3,
         "tracking_removed": ["source_tracking_slot", "target_tracking_slot", "target_tracking_publication"],
     }
     assert final["replication"]["replication_removed"] == ["subscription", "slot", "publication"]
-    with connects[0]() as source, connects[1]() as target:
-        query = "SELECT * FROM scores ORDER BY id"
-        assert source.execute(query).fetchall() == target.execute(query).fetchall()
+    assert final["tables"][0]["rows"] == 1000 and _equal(connects)
+
+
+def test_many_changed_keys_rehash_touched_chunks_and_equal_a_full_hash(chunked, monkeypatch):
+    import adapters.database.incremental_verification as incremental
+
+    monkeypatch.setattr(incremental, "KEY_ROWS", 2)  # three changed keys: chunk path
+    plan, streaming, connects, baseline = chunked
+    streaming.prepare_write_pause(plan, guard=lambda: None, reverse=False)
+    bounds = streaming.replication.tracking.chunks["scores"]
+    _touch(connects)
+    final = streaming.refresh(plan, expected_destination=baseline, guard=lambda: None)
+    verification = final["replication"]["phases"]["verification"]
+    assert (verification["recomputed_chunks"], verification["cached_chunks"]) == (3, 17)
+    assert verification["key_verified_tables"] == 0 and _equal(connects)
+    with connects[0]() as source:
         full = _chunked_digest(source, "scores", bounds, lambda: None)
     assert final["tables"][0] == {"table": "scores", "rows": full[0], "sha256": full[1]}
 
