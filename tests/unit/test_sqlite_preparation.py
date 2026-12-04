@@ -208,3 +208,40 @@ def test_actual_tug_artifact_stage_when_supplied():
     )
     assert result["conversion"]["row_counts"] == {"rounds": 13}
     assert result["requires_new_review"] is True
+
+
+def test_python_sqlite3_app_is_converted_deterministically_but_still_needs_review(tmp_path):
+    original = tmp_path / "python-app"
+    (original / "data").mkdir(parents=True)
+    (original / "app.py").write_text(
+        "import sqlite3\n\nconn = sqlite3.connect('data/scores.db')\n"
+        "print(conn.execute('SELECT winner FROM rounds WHERE id = ?', (1,)).fetchone())\n",
+        encoding="utf-8",
+    )
+    (original / "requirements.txt").write_text("flask==3.1.0\n", encoding="utf-8")
+    with sqlite3.connect(original / "data/scores.db") as connection:
+        connection.execute("CREATE TABLE rounds(id INTEGER PRIMARY KEY AUTOINCREMENT, winner TEXT NOT NULL)")
+        connection.execute("INSERT INTO rounds(winner) VALUES('A')")
+    conversion, _ = preflight_sqlite_conversion(original, inspect_infrastructure(original))
+    sources, principal, artifact = capture(original)
+    result = SqliteSourcePreparation(sources).prepare(
+        principal, artifact, conversion, expected_source_digest=artifact.source_digest
+    )
+    assert result["blockers"] == [
+        "postgres_application_conversion_review_required",
+        "database_binding_required",
+    ]
+    assert result["requires_new_review"] is True
+    application = result["conversion"]["application"]
+    assert application["converted"] is True and application["modules"] == ["app.py"]
+    from ports.artifacts import SourceArtifact
+
+    with sources.restore(principal, SourceArtifact.from_record(result["prepared_ref"])) as project:
+        assert (project / "app.py").read_text().startswith("import sky_sqlite_compat as sqlite3\n")
+        assert (
+            "PRIMARY_KEYS: dict[str, str] = {'rounds': 'id'}"
+            in (project / "sky_sqlite_compat.py").read_text()
+        )
+        assert (project / "requirements.txt").read_text() == "flask==3.1.0\npsycopg[binary]>=3.2,<4\n"
+    with sources.restore(principal, artifact) as project:  # the original artifact is untouched
+        assert (project / "app.py").read_text().startswith("import sqlite3\n")

@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from adapters.database.migrations import collect_sql_migrations
 from adapters.database.sqlite_snapshot import case_sensitive_identifiers, compile_sqlite_snapshot
 from application.deployment_core import source_digest
+from application.python_sqlite_conversion import convert_python_sqlite_application
 from ports.artifacts import SourceArtifact
 
 MIGRATION_NAME = "0000_sky_sqlite_import.sql"
@@ -112,9 +113,17 @@ class SqliteSourcePreparation:
                 work = Path(temporary) / "work"
                 shutil.copytree(project, work)
                 result = stage_sqlite_migration(project, work, conversion)
+                # Deterministic only for stdlib-sqlite3 Python apps it can check; otherwise unchanged.
+                application = convert_python_sqlite_application(work, conversion["schema"])
                 prepared = self.sources.capture_prepared(
                     principal, original, work, expected_digest=source_digest(work))
-        blockers = ["postgres_application_conversion_required", "database_binding_required"]
+        application = {key: value[:20] if isinstance(value, list) else value for key, value in application.items()}
+        result = {**result, "application": application}
+        blockers = [
+            "postgres_application_conversion_review_required" if application["converted"]
+            else "postgres_application_conversion_required",
+            "database_binding_required",
+        ]
         if case_sensitive_identifiers(conversion["schema"]):
             blockers.append("postgres_identifier_case_review_required")
         return {"original_ref": original.record(), "prepared_ref": prepared.record(),
