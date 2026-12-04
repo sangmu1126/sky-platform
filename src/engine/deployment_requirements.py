@@ -64,8 +64,7 @@ def deployment_requirements(
         },
         "evidence": evidence,
         "hypotheses": [
-            {"kind": kind, "evidence_ids": evidence_by_kind.get(kind, [])}
-            for kind in sorted(signal_names)
+            {"kind": kind, "evidence_ids": evidence_by_kind.get(kind, [])} for kind in sorted(signal_names)
         ],
         "unknowns": sorted(unknowns),
     }

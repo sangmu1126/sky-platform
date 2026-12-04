@@ -137,9 +137,12 @@ def run_dedicated_database(args, parser):
                 from adapters.aws.task_protection import EcsTaskProtection
 
                 protection = EcsTaskProtection()
-        elif not admission and not args.check_config:
-            if any(not value or str(UUID(value)) != value for value in (args.operation_id, args.attempt_id)):
-                raise ValueError("One canonical operation and attempt required")
+        elif (
+            not admission
+            and not args.check_config
+            and any(not value or str(UUID(value)) != value for value in (args.operation_id, args.attempt_id))
+        ):
+            raise ValueError("One canonical operation and attempt required")
     except (ValueError, TypeError, KeyError, PermissionError, OSError):
         parser.error("Invalid dedicated preparation configuration or identity")
     if args.check_config:

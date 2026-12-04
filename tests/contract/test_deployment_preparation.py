@@ -97,7 +97,9 @@ def upload(tmp_path):
             path = tmp_path / "scores.db"
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS " + table)
-                db.executemany(f"INSERT INTO {table.split('(')[0]} VALUES(?,?)", [(i, "A") for i in range(1, 14)])
+                db.executemany(
+                    f"INSERT INTO {table.split('(')[0]} VALUES(?,?)", [(i, "A") for i in range(1, 14)]
+                )
             files["data/scores.db"] = path.read_bytes()
             files["db.js"] = (
                 "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync('data/scores.db');"
