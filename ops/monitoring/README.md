@@ -243,3 +243,7 @@ k6는 전체 페이지를 반복 조회하지 않는다. 첫 페이지 또는 JO
 요청 성능을 측정하여 iteration당 한 요청이라는 부하 설정을 유지한다.
 새 회귀 테스트는 루프백 HTTP 서버 및 k6 모의 런타임에서 인증·페이지 실패를 확인한다.
 실제 ALB/Cognito 세션과 AWS 부하는 별도 검증이 필요하다.
+
+## 연속 동기화(CDC) 복제 관측
+
+`sky-service worker --mode environment-replication-observer --environment-execution-config <매니페스트>`는 CDC로 승인된 환경 이전마다 relay 추종을 펌프하고, 슬롯 상태와 추종 종료 권고를 `/metrics`(기본 `127.0.0.1:9109`)로 낸다. 양쪽 DB에 닿는 워커 네트워크에서 실행한다. Prometheus는 `prometheus/replication-targets/*.json`에 대상이 있을 때만 수집한다(예: `[{"targets": ["worker:9109"]}]`). 알림 규칙은 `sky-replication` 그룹에 있고 `alerts.test.yml`에서 검사한다. 자세한 내용은 `docs/environment-logical-replication.md`의 "정기 관측"을 본다.

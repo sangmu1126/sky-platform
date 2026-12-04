@@ -31,6 +31,21 @@
   - SQLite는 정수로 표현 가능한 REAL 값을 정수로 저장하므로 `-0.0`은 원본에서 이미 `0.0`이다.
 - **대소문자 식별자**: SQLite는 이름 대소문자를 구분하지 않지만 이전된 PostgreSQL 이름은 원래 대소문자를 유지하므로, 따옴표 없는 앱 SQL(`SELECT displayName FROM Users`)은 실패한다. 이런 이름이 있으면 미리보기에 `postgres_identifier_case_review` 차단과 이름 목록을, 준비 결과에 `postgres_identifier_case_review_required`를 추가한다. `sqlite_conversion` 검토 키 구성은 바꾸지 않았다.
 
+## Python `sqlite3` 앱의 결정적 변환 (2026-12-05)
+
+`SqliteSourcePreparation.prepare`는 SQL을 준비한 작업 복사본에 `convert_python_sqlite_application`을 적용한다. LLM 없이 같은 입력에 같은 결과를 낸다. 대상은 표준 라이브러리 `sqlite3`만 쓰는 Python 앱이다. 다른 앱(Node 등)과 거부된 앱은 바꾸지 않고, 기존 `postgres_application_conversion_required` 차단을 그대로 둔다.
+
+방식: 쿼리를 다시 쓰지 않는다. 앱의 `import sqlite3` / `from sqlite3 import ...`만 같은 줄에서 `sky_sqlite_compat`으로 바꾼다(줄 번호 유지). 이 모듈(`src/assets/runtime/sky_sqlite_compat.py`)은 psycopg로 libpq 표준 `PG*` 환경변수(Sky가 바인딩한 DB)에 접속하고 sqlite3 API를 흉내 낸다. SQLite 파일 경로는 무시한다.
+
+- 유지하는 sqlite3 동작: `?`·`:name` 매개변수, `with conn:`(커밋/롤백, 연결 유지), `isolation_level = None` 자동 커밋, `Row`(인덱스·대소문자 무시 이름·`keys()`·`dict(row)`), 단일 정수 키 테이블의 `lastrowid`(검토된 스키마로 `RETURNING`), `executescript`, `sqlite3.IntegrityError` 등 예외 이름, `sum()` 결과를 int/float로(PostgreSQL NUMERIC → SQLite 숫자).
+- 번역하는 방언: `INSERT OR IGNORE` → `ON CONFLICT DO NOTHING`, `IFNULL` → `COALESCE`, `LIKE` → `ILIKE`(SQLite LIKE는 ASCII 대소문자 무시), `TRUE`/`FALSE` → 1/0, `datetime('now')`·`CURRENT_TIMESTAMP` 등 → UTC 텍스트, `CREATE TABLE`의 `INTEGER PRIMARY KEY [AUTOINCREMENT]` → identity와 타입 이름, 일부 `PRAGMA`(foreign_keys, journal_mode 등)는 무시, `BEGIN`/`COMMIT`/`ROLLBACK` 문은 연결 메서드로.
+- 그 밖은 실행하지 않고 `NotSupportedError`: `INSERT OR REPLACE`/`REPLACE INTO`(충돌 대상 필요), `strftime` 등 SQLite 전용 함수, `GLOB`/`REGEXP`, `LIMIT a, b`, 번호 매개변수 `?NNN`, 그 밖의 `PRAGMA`.
+- 변환기는 실행 전에 거부한다(파일:줄 포함): 모든 **리터럴 SQL**(execute/executemany/executescript의 첫 인자, 모듈 상수, 문자열 덧셈)을 같은 번역기로 검사, 큰따옴표로 쓴 문자열(스키마에 없는 이름), sqlite 전용 API(`create_function`, `create_collation`, `set_authorizer`, 확장 로드, `iterdump`, `total_changes`, `text_factory` 등), 메모리 DB, `detect_types`, 여러 SQLite 파일, ORM·비동기 드라이버(SQLAlchemy, aiosqlite 등), `requirements.txt`가 아닌 의존성 파일.
+- f-string 등 동적 SQL은 실행 시 번역되지만 미리 증명할 수 없어 `review` 목록에 남긴다.
+- 결과: `requirements.txt`에 `psycopg[binary]>=3.2,<4`를 추가하고, 호환 모듈을 루트와 변환된 모듈의 디렉터리마다 둔다(스크립트 실행 시 `sys.path[0]`). 차단은 `postgres_application_conversion_review_required`로 바뀐다. **새 검토가 여전히 필요하다**(`requires_new_review: True`). 상태 값(`application_conversion_required`)은 소비자 호환을 위해 그대로 둔다.
+- 알려진 차이: SQLite 타입 친화성은 흉내 내지 않는다. TEXT 컬럼과 int 매개변수 비교는 오류가 난다. `avg()`처럼 정수로 떨어지는 NUMERIC은 int로 온다.
+- 검증: `tests/contract/test_python_sqlite_conversion.py`가 같은 예제 앱(`tests/fixtures/python_sqlite_app`)을 SQLite 원본과 변환 후 PostgreSQL에서 실행해 출력 JSON이 같음을 확인한다(이관된 행, identity 이어짐, 대소문자 무시 검색, 중복 키 예외, 자동 커밋 포함). 준비 단계는 SQLite 파일을 지우므로 변환본의 답은 PostgreSQL에서만 나올 수 있다.
+
 ## 아직 연결하지 않은 경계
 
 후속 준비 큐 구현은 b-sqlite-preparation-queue.md를 참고한다. 이 서비스는 승인된 deploy 작업의 소비 루프에는 등록하지 않는다. 현재 승인된 deploy 작업의 소스를 변환하면 승인 digest가 깨지므로 build consumer가 소스를 임의로 수정하도록 연결해서는 안 된다.

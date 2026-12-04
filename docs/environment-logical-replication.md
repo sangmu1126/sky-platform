@@ -16,6 +16,9 @@
 | 소스 | 역할 |
 | --- | --- |
 | `src/adapters/database/logical_replication.py` | 사전 검사, 발행·슬롯·구독 생성, 상태, 초기 동기화 대기, 배리어, 멱등 정리 |
+| `src/adapters/database/logical_relay.py`, `pgoutput.py` | 구독 없이 워커가 슬롯을 디코딩해 반영하는 추종(정확히 한 번), pgoutput v1 해석 |
+| `src/adapters/database/incremental_verification.py` | 추적 슬롯과 온라인 해시로 배리어에서 바뀐 청크만 검증 |
+| `src/application/replication_observation.py`, `src/interfaces/replication_observer.py` | 정기 `maintain()`(relay 펌프·슬롯 상태·추종 종료 권고)과 Prometheus `/metrics` |
 | `src/adapters/database/logical_environment_transfer.py` | 등록·TLS·소유권 검증을 기존 `PostgresEnvironmentTransfer`에 위임하고 `copy`/`refresh` 계약 제공 |
 | `src/application/environment_cutover.py` | 방식별 기준선 범위와 `continuous_sync` 기록 |
 | `src/application/environment_execution_effect.py` | 워커 효과에서 방식별 기준선(스트리밍·소진) 검증 |
@@ -89,13 +92,58 @@
 
 복귀와 재이전 모두 짧은 배리어로 끝나고, 스냅샷 전체 복사가 필요 없다. 추종이 도는 동안에는 현재 주 DB에 슬롯이 남아 WAL을 붙잡으므로, 복구 기간(`source_retention_seconds`)이 끝나면 `retire_follow()`로 제거한다. 대기 DB는 앱 쓰기 ACL이 차단된 상태로 구독만 반영한다.
 
+### 워커 relay 추종 (AWS→VM 이전의 역방향, `logical_relay.py`)
+
+네이티브 추종은 **구독자 서버**가 발행자에 접속하고, 발행자 CA 파일을 구독자 서버 파일시스템에 둬야 한다. AWS→VM 이전 뒤의 역방향(VM이 주 DB, RDS가 대기)에서는 둘 다 어렵다. RDS가 사설 VM에 닿는 경로가 보통 없고, RDS에는 파일을 둘 수 없다. relay는 같은 발행과 `pgoutput` 슬롯을 VM에 두되, **이미 양쪽 DB에 접속하는 Sky 워커**가 SQL 인터페이스(`pg_logical_slot_peek_binary_changes`)로 슬롯을 디코딩해 RDS에 직접 반영한다. RDS에서 VM으로 가는 네트워크도, RDS 쪽 CA 파일도 필요 없다.
+
+- 등록: `RegisteredContinuousSyncRoute.relay_follow_name`(`sky_lr_<16 hex>`, 정방향 이름과 달라야 함). 값이 있을 때만 조립 문서에 들어가므로, 이 값이 없는 기존 CDC 등록의 `composition_ref`는 바뀌지 않는다. 추종이 생기므로 큰 데이터·넓은 스키마도 이전할 수 있다(청크 검증 허용).
+- **정확히 한 번 반영**:
+  1. RDS에 같은 이름의 빈 "표시 발행"을 만들고, 그 주석 `sky-relay-v1 lsn=<커밋 LSN>`에 마지막으로 반영한 원본 커밋을 적는다. 이 주석은 반영한 행과 **같은 RDS 트랜잭션**에서 바뀐다.
+  2. VM 슬롯은 RDS 커밋 뒤에만 전진시킨다(`pg_replication_slot_advance`). 그 사이에 워커가 죽으면 같은 트랜잭션들을 다시 디코딩하지만, 커밋 LSN이 표시값 이하라 건너뛴다(계약 테스트로 확인: 재실행 시 반영 0건).
+  3. 여러 워커가 동시에 돌면 RDS 권고 잠금으로 직렬화한다.
+  - 표시 발행은 스키마 객체가 아니라 인벤토리·스키마 해시에 영향이 없다. RDS 역할에 필요한 권한(DB `CREATE`)은 정방향 발행 생성에 이미 필요한 것과 같다.
+- **어긋남은 멈춘다**: UPDATE/DELETE가 정확히 1행을 찾지 못하면(누군가 펜스를 우회해 대기 DB에 썼음) 그 회차 전체를 롤백하고 멈춘다. 네이티브 반영은 이 경우 로그만 남기고 넘어간다.
+- 반영: 파이프라인 모드, 테이블·컬럼 조합마다 같은 쿼리 문자열(서버가 준비된 계획을 재사용). 값은 발행자 출력 함수의 텍스트를 구독자 입력 함수로 넘기므로 양쪽 세션의 날짜·간격·부동소수·bytea 형식을 고정한다. 키를 바꾸지 않은 UPDATE는 키 컬럼을 다시 쓰지 않는다(`GENERATED ALWAYS` identity 보호). 재전송되지 않은 TOAST 값은 그대로 둔다.
+- relay는 누군가 펌프해야 움직인다. 정기 관측(`maintain()`, 아래)이 주기적으로 펌프하고, 복귀(`rollback`) 직전 쓰기 중지 예산 **밖에서** 밀린 변경을 먼저 반영한다(`prepare_write_pause(reverse=True)`). 그래서 복귀 배리어는 펜스 이후 꼬리만 반영한다. 배리어는 정확한 LSN까지 디코딩하므로 keepalive 대기가 없다.
+- 한계: 초기 복사 없음(배리어 직후 추종 전용). 새 테이블은 원본에서 잠근 채 비어 있음을 확인하고 발행에 추가한다(행이 있으면 거부). 추종 중 테이블 삭제는 그 테이블의 남은 변경이 있으면 실패한다. 양쪽 UTF8.
+- 처리량(로컬, 고부하): 5,200건 변경 약 4.8초(초당 약 1,080건).
+- **실제 RDS에서는 검증하지 않았다.** RDS에서 표시 발행 생성과 주석 변경, 워커 역할의 테이블 DML 권한을 확인해야 한다.
+
+### 증분 검증 (`incremental_verification.py`)
+
+배리어 검증은 원래 데이터 크기에 비례했다. 이제 쓰기 중지 **전**(온라인)에 한 번 전체 해시를 계산해 두고, 배리어에서는 그 뒤 바뀐 청크만 다시 계산한다.
+
+1. `prepare_write_pause()`(승격·복귀 모두, 쓰기 중지 예산 밖): 원본과 대상에 추적 슬롯(`<이름>_v`)을 만들고, **그 뒤에** 테이블과 기본 키 청크(1만 행 단위)의 해시를 양쪽에서 계산한다.
+2. 배리어: 두 추적 슬롯을 소비해 바뀐 키를 모으고, 그 키가 속한 청크와 온라인 해시가 서로 달랐던 청크만 양쪽에서 다시 계산한다. 나머지는 온라인 해시를 쓴다.
+
+정확성: 대상 추적 슬롯은 복제가 반영한 행뿐 아니라 **복제를 우회한 쓰기(삭제 포함)**도 본다. 그래서 어떤 슬롯도 보고하지 않은 청크는 온라인 해시 이후 양쪽 모두 바뀌지 않았고, 그때 같았으므로 지금도 같다. 결과는 같은 경계의 전체 해시와 같은 값이다(계약 테스트: 전체 해시와 일치, 대상만 지운 행을 "건드리지 않은 청크"에서 잡아냄).
+
+- 조건: 양쪽 `wal_level=logical`, 슬롯 생성 권한, 빈 슬롯 1개. 하나라도 없으면 이유와 함께 기존 전체 검증으로 돌아간다. 청크 해시는 스냅샷 경로의 형식이 아니므로 **추종이 있을 때만** 켠다. 추종이 없으면 데이터가 작아(9만 행 이하) 전체 검증도 빠르다.
+- 증거: `phases.verification`에 방식, 다시 계산한 청크·테이블 수, 재사용한 청크 수, 정리한 추적 객체를 남긴다. `replication_removed`는 그대로(구독·슬롯·발행)다.
+- 실측(`tests/live/bench_incremental_verification.py`, 95만 행, 펜스 전 쓰기 2,000건, 부하 평균 18~20):
+
+  | 방식 | 쓰기 패턴 | 쓰기 중지 | 검증 | 다시 계산한 청크 |
+  | --- | --- | --- | --- | --- |
+  | 전체 | 최근 행 갱신 + 추가 | 45.0초 | 33.5초 | (전체) |
+  | 증분 | 최근 행 갱신 + 추가 | **2.7초** | 1.9초 | 95개 중 1개 |
+  | 증분 | 전체에 고르게 흩어진 갱신 | 29.5초 | 27.2초 | 95개 중 95개 |
+
+  온라인 해시는 쓰기 중지 밖에서 23.7초 걸렸다. 쓰기가 모든 청크에 고르게 흩어지면 이득이 없다(모든 청크를 다시 계산). 보통 앱처럼 최근 행에 몰리면 쓰기 중지가 데이터 크기와 무관해진다.
+
+### 정기 관측 (`replication_observation.py`, 워커 `--mode environment-replication-observer`)
+
+- 같은 운영자 고정 매니페스트(`--environment-execution-config`)에서 CDC 등록만 골라, 각 등록의 런타임을 열고 `maintain()`을 호출한다: relay 추종 펌프 → 방향별 슬롯 상태 → 추종 종료 권고. 컷오버 단계는 기록하지 않고(저널 호출 거부), 아무것도 종료·삭제하지 않는다.
+- `/metrics`(기본 `127.0.0.1:9109`, `--metrics-host`/`--metrics-port`)로 Prometheus 지표를 낸다: `sky_replication_observation_up`, `..._last_success_timestamp_seconds`, `sky_replication_slot_{present,active,retained_bytes,lag_bytes,risk}`, `sky_replication_follow_age_seconds`, `sky_replication_follow_retire_due`, `sky_replication_relay_last_pass_transactions`. 실패는 예외 클래스 이름만 남긴다(드라이버 메시지에 호스트·역할·SQL이 들어갈 수 있음).
+- 알림(`ops/monitoring/prometheus/alerts.yml`, promtool 테스트 포함): 관측기 다운(critical), 관측 실패 5분, 관측 정체 5분, 슬롯 critical 1분, 슬롯 warning 15분, **추종 종료 권고 10분**. 스크레이프 대상은 `replication-targets/*.json`(file_sd)에 관측기가 실제로 도는 곳만 추가한다. 파일이 없으면 시계열도 알림도 없다.
+- `--once`는 한 번 관측하고 JSON 한 줄씩 출력한 뒤, 실패한 등록이 있으면 종료 코드 1로 끝난다.
+
 ## 복구 가능성 검사 (추종이 없을 때)
 
 추종이 없으면 복귀는 스냅샷 역방향 복구에 의존한다. 그런데 스냅샷 경로는 좁은 스키마 프로필, 100,000행·64 MiB 한도, `_digest` 형식의 청크 아닌 해시만 다룰 수 있다. 그래서 `check_recoverable()`(읽기 전용)이 다음 두 시점에 이 조건을 확인하고, 맞지 않으면 "register a follow route"로 거부한다.
 - `copy()` 시작 전
 - `EnvironmentDatabaseCutover.promote()`의 쓰기 중지 예산이 시작되기 전. 이때는 펜스나 트래픽 차단이 아직 없다.
 
-추종이 없는 transport는 청크 검증 자체를 허용하지 않는다. 검사 이후 쓰기가 계속돼 테이블이 한도를 넘으면, 배리어가 반영을 멈추기 전에 거부한다. 그래서 검사에는 10% 여유를 둔다. CDC transport에 이 검사 메서드가 없으면 전환을 거부한다. 확장 스키마나 큰 데이터는 추종을 등록해야 한다. 현재 AWS/VM 조립은 추종을 등록하지 않으므로 이 조건이 그대로 적용된다.
+추종이 없는 transport는 청크 검증 자체를 허용하지 않는다. 검사 이후 쓰기가 계속돼 테이블이 한도를 넘으면, 배리어가 반영을 멈추기 전에 거부한다. 그래서 검사에는 10% 여유를 둔다. CDC transport에 이 검사 메서드가 없으면 전환을 거부한다. 확장 스키마나 큰 데이터는 추종을 등록해야 한다. AWS/VM 조립에서는 `relay_follow_name`을 등록하면 이 제한이 풀린다(위 워커 relay 추종).
 
 TUG 게임 작업 워커(`environment_jobs`)는 쓰기 중지 전용이라, CDC 등록은 외부 효과 전에 거부한다. CDC는 등록된 환경 효과 경로로 실행한다.
 
@@ -108,7 +156,7 @@ TUG 게임 작업 워커(`environment_jobs`)는 쓰기 중지 전용이라, CDC 
 - `health()`(읽기 전용)는 Sky 소유 슬롯마다 활성 여부, `wal_status`, 보유 WAL(`restart_lsn` 기준), 지연 바이트, `safe_wal_size`를 보고한다. 판정은 다음과 같고, 아무것도 지우거나 다시 만들지 않는다.
   - `warning`: 구독자 미연결이거나 보유량이 기준(기본 1 GiB)을 넘음
   - `critical`: `wal_status`가 `unreserved`/`lost`
-- 사전 검사는 원본 `max_slot_wal_keep_size`가 무제한(-1)이면 경고를 반환한다. 운영에서는 한도를 두거나 `health()`를 관측에 연결한다(아직 연결하지 않았다).
+- 사전 검사는 원본 `max_slot_wal_keep_size`가 무제한(-1)이면 경고를 반환한다. 운영에서는 한도를 두고, 정기 관측(위)의 슬롯 알림을 켠다. relay 슬롯은 펌프할 때만 활성이므로 "미연결"로 경고하지 않고, 한가한 회차마다 확인 위치를 현재 WAL로 옮겨 WAL을 붙잡지 않는다.
 - 복제 중 스키마가 바뀌면 배리어를 거부한다. 논리복제는 DDL을 옮기지 않는다.
 
 ### 스트리밍·추종 중 앱 마이그레이션
@@ -146,15 +194,12 @@ TUG 게임 작업 워커(`environment_jobs`)는 쓰기 중지 전용이라, CDC 
 
 ## 아직 연결하지 않은 것
 
-- **AWS/VM 런타임은 코드상 연결만 했다**: 조립 등록의 선택 필드 `continuous_sync`(`RegisteredContinuousSyncRoute`: 발행자 포트, `sky_repl_` 복제 역할, VM DB 서버 안의 RDS CA 경로, 복제 이름)와 Secret 용도 `source_replication_database`가 CDC 등록일 때만 필수이고, 쓰기 중지 등록에서는 금지된다. 이 필드가 없는 기존 등록의 `composition_ref`는 그대로다. 구독자는 등록된 RDS 호스트명에 `verify-full`로 접속한다. VM 서버에서 RDS로의 네트워크 경로, `rds.logical_replication=1`, 실제 RDS 논리복제는 **검증하지 않았다**. 원본 `wal_level`과 `REPLICATION` 권한은 실행 시 사전 검사가 확인한다. RDS → VM 역방향 추종은 등록하지 않는다. RDS가 사설 VM에 접속하는 경로가 보통 없기 때문이다.
-- **검증 시간**: 청크·병렬화했지만 배리어 해시는 여전히 데이터 크기에 비례한다(95만 행 약 11초, 고부하 로컬). 차단 전에 대량 데이터를 검증하고 차단 후에는 변경분만 비교하는 증분 방식은 후속 과제다. 검토한 결과, 지금 구조로는 실익이 작다.
-  - 미리 검증하려면 양쪽 상태가 같은 LSN 시점이어야 하는데, 구독자를 특정 LSN에서 멈출 수단이 없다.
-  - 두 번째 슬롯(`EXPORT_SNAPSHOT`)으로 원본 스냅샷과 변경된 키를 추적해도, 대상 쪽 해시는 차단 중에 다시 계산해야 한다. 그래서 줄어드는 비용은 원본 쪽 절반뿐이다.
-  - 의미 있는 단축에는 대상 쪽 변경 추적(예: 구독자 쪽 디코딩이나 테이블별 변경 카운터)이 필요하다.
-- **AWS→VM 이전의 역방향 추종(설계 미정)**: 추종은 RDS가 VM을 구독해야 한다. 그러려면 두 가지가 필요하다.
-  1. RDS에서 사설 VM으로 가는 네트워크 경로. 현재 등록에는 없다.
-  2. RDS 서버에서 쓸 `verify-full`용 CA 지정. 이 설계는 구독자 서버의 CA 파일 경로를 요구하는데, RDS는 서버 파일을 둘 수 없어 같은 방식이 불가능할 수 있다(**확인 필요**).
-
-  대안: Sky 워커가 VM 쪽 변경을 읽어 RDS에 적용하는 외부 반영기를 둔다. 그전까지 AWS→VM CDC 이전의 복귀는 스냅샷 복구 범위로 제한되고, `check_recoverable()`이 이를 강제한다.
-- **추종 종료 시점 자동화**: 발행 주석에 시작 시각과 모드(`copy`/`follow`)를 기록한다. `health()`는 추종이 승인된 `source_retention_seconds`를 넘으면 `recommendation: retire_follow`(`automatic: false`)를 낸다. 실제 종료(`retire_follow()`)는 운영자나 후속 작업이 한다. 이 권고를 정기 관측에 연결하지는 않았다.
+- **실제 AWS/RDS에서 검증하지 않았다.** 조립 등록의 선택 필드 `continuous_sync`(`RegisteredContinuousSyncRoute`: 발행자 포트, `sky_repl_` 복제 역할, VM DB 서버 안의 RDS CA 경로, 복제 이름, 선택 `relay_follow_name`)와 Secret 용도 `source_replication_database`는 CDC 등록일 때만 필수이고, 쓰기 중지 등록에서는 금지된다. 확인할 것:
+  - VM DB 서버에서 RDS로의 네트워크 경로, `rds.logical_replication=1`(재부팅), 실제 RDS 발행·슬롯
+  - VM 서버의 `passfile` 배치
+  - relay: RDS 표시 발행 생성·주석 변경, 워커 역할의 RDS 테이블 DML 권한, 실제 처리량
+  - 증분 검증: RDS 쪽 추적 슬롯 생성(`rds_replication`), 빈 슬롯 수
+  - 정기 관측기의 호스팅 위치(양쪽 DB에 닿는 워커 네트워크)와 Prometheus 스크레이프 경로
+- **증분 검증의 한계**: 쓰기가 모든 청크에 고르게 흩어지면 이득이 없다. 더 줄이려면 행 단위 해시 캐시가 필요하다(메모리 상한 설계 필요).
+- **추종 종료는 수동**: 권고와 알림까지만 자동이다. `retire_follow()`는 복귀가 더 이상 필요 없다는 판단 뒤 운영자가 실행한다.
 - WebSocket·메모리 세션 이전, 무중단 전환, 임의 앱의 writer 조사는 범위 밖이다.
