@@ -164,8 +164,14 @@ class PostgresEnvironmentTransfer(PostgresPromotionSynchronizer):
             guard()
         return {"plan_id": transfer.document()["plan_id"], "registration_verified": True, "mutation": False}
 
+    def _snapshot_profile(self, transfer):
+        # Stop before any effect: a continuous-sync approval must not become a snapshot copy.
+        if transfer.policy.method != "write_freeze":
+            raise ValueError("Continuous-sync registration requires the logical replication transport")
+
     def copy(self, transfer, *, guard):
         self._registered(transfer, guard)
+        self._snapshot_profile(transfer)
         return self._copy_registered_snapshot(
             transfer.document(),
             transfer.source,
@@ -178,6 +184,8 @@ class PostgresEnvironmentTransfer(PostgresPromotionSynchronizer):
         self._registered(transfer, guard)
         if type(reverse) is not bool:
             raise ValueError("Explicit transfer direction required")
+        if not reverse:
+            self._snapshot_profile(transfer)
         plan = transfer.document()
         if (
             not isinstance(expected_destination, dict)
@@ -191,6 +199,8 @@ class PostgresEnvironmentTransfer(PostgresPromotionSynchronizer):
                 "locked_table_snapshot_copy",
                 "final_locked_refresh",
                 "reverse_recovery_copy",
+                # Drained logical replication (same digest format) exists only for cdc approvals.
+                *(("logical_replication_drained",) if transfer.policy.method == "cdc" else ()),
             }
         ):
             raise ValueError("Exact registered transfer baseline required")

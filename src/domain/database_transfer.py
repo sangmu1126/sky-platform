@@ -16,6 +16,13 @@ from domain.database_migration import (
     validate_workload_ownership,
 )
 
+# The method is part of the approved document (and plan_id): a worker cannot
+# switch a write-pause registration to continuous sync or back.
+PROFILES = {
+    "write_freeze": "registered_postgres_write_pause_v1",
+    "cdc": "registered_postgres_logical_replication_v1",
+}
+
 
 @dataclass(frozen=True)
 class RegisteredDatabaseTransfer:
@@ -46,15 +53,17 @@ class RegisteredDatabaseTransfer:
             or any(c not in "0123456789abcdef" for c in self.source_revision)
         ):
             raise ValueError("Exact source revision digest required")
+        # "cdc" streams with logical replication first; the final cutover is still a
+        # bounded single-writer pause, so both methods need a positive budget and RPO 0.
         if not isinstance(self.policy, MigrationSafetyPolicy) or (
-            self.policy.method != "write_freeze"
+            self.policy.method not in PROFILES
             or self.policy.write_pause_budget_seconds <= 0
             or self.policy.recovery_point_objective_seconds != 0
         ):
             raise ValueError("Explicit positive write-pause budget and zero-loss policy required")
 
     def document(self) -> dict:
-        payload = {"schema_version": 1, "profile": "registered_postgres_write_pause_v1", **asdict(self)}
+        payload = {"schema_version": 1, "profile": PROFILES[self.policy.method], **asdict(self)}
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()

@@ -104,13 +104,22 @@ def test_unsafe_placements_cannot_be_registered(change):
     "policy",
     [
         MigrationSafetyPolicy(0, 600, 86400),
-        MigrationSafetyPolicy(120, 600, 86400, method="cdc"),
+        MigrationSafetyPolicy(0, 600, 86400, method="cdc"),
         MigrationSafetyPolicy(120, 600, 86400, recovery_point_objective_seconds=1),
+        MigrationSafetyPolicy(120, 600, 86400, recovery_point_objective_seconds=1, method="cdc"),
     ],
 )
-def test_transport_does_not_claim_cdc_zero_pause_or_lossy_recovery(policy):
+def test_transport_does_not_claim_zero_pause_or_lossy_recovery(policy):
     with pytest.raises(ValueError, match="write-pause"):
         replace(transfer(), policy=policy)
+
+
+def test_continuous_sync_is_a_distinct_approved_registration():
+    snapshot = transfer()
+    streaming = replace(snapshot, policy=MigrationSafetyPolicy(120, 600, 86400, method="cdc"))
+    assert snapshot.document()["profile"] == "registered_postgres_write_pause_v1"
+    assert streaming.document()["profile"] == "registered_postgres_logical_replication_v1"
+    assert streaming.document()["plan_id"] != snapshot.document()["plan_id"]
 
 
 def test_same_provider_stays_on_its_own_registered_executor():
@@ -215,3 +224,18 @@ def test_resolved_addresses_preserve_tls_hostname_and_explicit_tunnel_pin(
         with pytest.raises(ValueError, match="hostaddr"):
             transport._verify_connection(db, endpoint)
         db.execute.assert_not_called()
+
+
+def test_write_pause_registration_never_accepts_a_drained_replication_baseline(tmp_path):
+    spec, transport, _, _, _ = adapter(tmp_path)
+    plan = spec.document()
+    drained = {
+        **{key: plan[key] for key in ("plan_id", "source", "target")},
+        "verified_scope": "logical_replication_drained",
+        "source_retained": True,
+        "routing_changed": False,
+        "ready_to_cutover": False,
+        "requires_final_write_freeze": True,
+    }
+    with pytest.raises(ValueError, match="Exact registered transfer baseline"):
+        transport.refresh(spec, expected_destination=drained, guard=lambda: None, reverse=True)

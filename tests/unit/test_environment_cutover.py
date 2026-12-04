@@ -98,3 +98,102 @@ def test_changed_registration_or_baseline_never_becomes_an_execution():
     with pytest.raises(ValueError):
         flow.promote(spec, {**baseline, "plan_id": "other"})
     assert not events and not traffic.closed
+
+
+def test_logical_replication_transport_is_reported_and_keeps_its_own_baselines():
+    spec, snapshot_flow, baseline, source, target, traffic, events, now = fixture()
+    streaming = {**baseline, "verified_scope": "logical_replication_streaming"}
+    with pytest.raises(ValueError):
+        snapshot_flow.promote(spec, streaming)
+    with pytest.raises(ValueError, match="sync mode"):
+        EnvironmentDatabaseCutover(
+            spec,
+            Mock(transfer=spec, continuous_sync=True),
+            source,
+            target,
+            traffic,
+            guard=lambda: None,
+            journal=events.append,
+        )
+    spec = replace(spec, policy=replace(spec.policy, method="cdc"))
+    source, target = Fence(spec.source), Fence(spec.target)
+    streaming = {**streaming, **{key: spec.document()[key] for key in ("plan_id", "source", "target")}}
+    transport = Mock(transfer=spec, continuous_sync=True)
+    transport.refresh.side_effect = lambda transfer, **kwargs: {
+        **kwargs["expected_destination"],
+        "verified_scope": "reverse_recovery_copy" if kwargs.get("reverse") else "logical_replication_drained",
+    }
+    flow = EnvironmentDatabaseCutover(
+        spec,
+        transport,
+        source,
+        target,
+        traffic,
+        guard=lambda: None,
+        journal=events.append,
+        clock=lambda: now[0],
+    )
+    with pytest.raises(ValueError):
+        flow.promote(spec, {**streaming, "verified_scope": "locked_table_snapshot_copy"})
+    result = flow.promote(spec, streaming)
+    # Changes streamed before the pause, but cutover is still a bounded single-writer pause.
+    assert result["continuous_sync"] is True and result["availability_mode"] == "bounded_write_pause"
+    assert result["baseline"]["verified_scope"] == "logical_replication_drained"
+    assert not source.enabled and target.enabled
+    flow.rollback(spec, result["baseline"])
+    assert source.enabled and not target.enabled and traffic.binding == asdict(spec.source)
+
+
+def test_unrecoverable_continuous_cutover_is_refused_before_any_fence():
+    spec, _, baseline, _, _, traffic, events, now = fixture()
+    spec = replace(spec, policy=replace(spec.policy, method="cdc"))
+    source, target = Fence(spec.source), Fence(spec.target)
+    transport = Mock(transfer=spec, continuous_sync=True)
+    transport.check_recoverable.side_effect = ValueError("register a follow route")
+    flow = EnvironmentDatabaseCutover(
+        spec,
+        transport,
+        source,
+        target,
+        traffic,
+        guard=lambda: None,
+        journal=events.append,
+        clock=lambda: now[0],
+    )
+    streaming = {
+        **baseline,
+        **{key: spec.document()[key] for key in ("plan_id", "source", "target")},
+        "verified_scope": "logical_replication_streaming",
+    }
+    with pytest.raises(ValueError, match="follow"):
+        flow.promote(spec, streaming)
+    assert not events and not traffic.closed and source.enabled and target.enabled
+    transport.refresh.assert_not_called()
+
+
+def test_continuous_transport_without_a_recoverability_check_cannot_cut_over():
+    spec, _, baseline, _, _, traffic, events, now = fixture()
+    spec = replace(spec, policy=replace(spec.policy, method="cdc"))
+
+    class Transport:
+        continuous_sync = True
+        transfer = spec
+
+    flow = EnvironmentDatabaseCutover(
+        spec,
+        Transport(),
+        Fence(spec.source),
+        Fence(spec.target),
+        traffic,
+        guard=lambda: None,
+        journal=events.append,
+        clock=lambda: now[0],
+    )
+    streaming = {
+        **baseline,
+        **{key: spec.document()[key] for key in ("plan_id", "source", "target")},
+        "verified_scope": "logical_replication_streaming",
+    }
+    with pytest.raises(ValueError, match="prove rollback"):
+        flow.promote(spec, streaming)
+    assert not events and not traffic.closed

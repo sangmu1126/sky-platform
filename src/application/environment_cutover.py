@@ -57,6 +57,10 @@ class EnvironmentDatabaseCutover(DatabaseCutover):
         ):
             raise ValueError("Matching registered environment transport required")
         self.transfer = transfer
+        # Logical replication streams before the pause; the pause itself stays bounded.
+        self.continuous_sync = getattr(transport, "continuous_sync", False) is True
+        if self.continuous_sync != (transfer.policy.method == "cdc"):
+            raise ValueError("Transport sync mode differs from the approved transfer method")
         self._external_guard, self._clock, self._deadline = guard, clock, None
         if (
             source_fence.binding != transfer.source
@@ -89,7 +93,7 @@ class EnvironmentDatabaseCutover(DatabaseCutover):
             return {
                 **result,
                 "availability_mode": "bounded_write_pause",
-                "continuous_sync": False,
+                "continuous_sync": self.continuous_sync,
                 "operation_elapsed_seconds": self._clock() - started,
                 "write_pause_budget_seconds": self.transfer.policy.write_pause_budget_seconds,
             }
@@ -101,7 +105,12 @@ class EnvironmentDatabaseCutover(DatabaseCutover):
             plan != self.transfer.document()
             or not isinstance(baseline, dict)
             or any(baseline.get(key) != plan[key] for key in ("plan_id", "source", "target"))
-            or baseline.get("verified_scope") not in {"locked_table_snapshot_copy", "final_locked_refresh"}
+            or baseline.get("verified_scope")
+            not in (
+                {"logical_replication_streaming", "logical_replication_drained"}
+                if self.continuous_sync
+                else {"locked_table_snapshot_copy", "final_locked_refresh"}
+            )
             or baseline.get("source_retained") is not True
             or baseline.get("routing_changed") is not False
             or baseline.get("ready_to_cutover") is not False
@@ -110,6 +119,14 @@ class EnvironmentDatabaseCutover(DatabaseCutover):
             raise ValueError("Exact registered environment copy baseline required")
 
     def promote(self, transfer, baseline):
+        # Before the write-pause budget starts: never fence writers for a cutover whose
+        # rollback the registered transport could not carry out.
+        if self.continuous_sync:
+            check = getattr(self.sync.transport, "check_recoverable", None)
+            if not callable(check):
+                raise ValueError("Continuous-sync transport must prove rollback is possible before cutover")
+            self._external_guard()
+            check(transfer, guard=self._external_guard)
         return self._run_bounded(super().promote, transfer, baseline)
 
     def rollback(self, transfer, final_baseline):
