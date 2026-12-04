@@ -6,7 +6,7 @@ import ssl
 from datetime import UTC, datetime, timedelta
 from http.server import ThreadingHTTPServer
 from threading import Thread
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import pytest
@@ -166,6 +166,15 @@ def test_pinned_private_transport_preserves_tls_identity_and_never_redirects(htt
 def test_authenticated_invalid_framing_never_reaches_gate(https_app, headers, data):
     _, _, gate, traffic, calls, url, trust = https_app
     headers = {**headers, "Authorization": "Bearer " + traffic()._token}
-    with pytest.raises(HTTPError) as error:
+    try:
         urlopen(Request(url + "/control", data=data, headers=headers), context=trust, timeout=5)
-    assert error.value.code == 400 and not calls and not gate.blocked
+    except HTTPError as error:
+        assert error.code == 400
+    except (ConnectionError, URLError) as error:
+        # The server rejects before reading the whole body and closes; under load the
+        # client can see that close (reset/broken pipe) instead of the 400 it was sent.
+        reason = getattr(error, "reason", error)
+        assert isinstance(reason, ConnectionError), error
+    else:
+        pytest.fail("Invalid framing was accepted")
+    assert not calls and not gate.blocked
